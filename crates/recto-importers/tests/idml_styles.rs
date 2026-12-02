@@ -262,3 +262,15 @@ fn a_br_inside_a_paragraph_stays_a_break_of_that_paragraph() {
         .collect();
     assert_eq!(texts, ["First line", "Second line", "Next paragraph"]);
 }
+
+#[test]
+fn reads_the_current_page_number_marker_as_a_page_token() {
+    let story = last_range("Text", "Running head <?ACE 18?>");
+    let project = parse_idml_package(&book(&story)).unwrap();
+    let frame = text_frames(&project)
+        .into_iter()
+        .find(|f| f.id == "idml-chapter")
+        .unwrap();
+    // "Current Page Number" is a processing instruction in the story; other markers carry no text.
+    assert_eq!(frame.text.trim(), "Running head {{page}}");
+}

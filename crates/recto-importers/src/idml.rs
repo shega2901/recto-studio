@@ -930,8 +930,19 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 for node in cr.descendants().filter(|n| n.is_element()) {
                     match node.tag_name().name() {
                         "Content" => {
-                            for ch in node.children().filter(|c| c.is_text()) {
-                                range_text.push_str(ch.text().unwrap_or(""));
+                            for ch in node.children() {
+                                if ch.is_text() {
+                                    range_text.push_str(ch.text().unwrap_or(""));
+                                } else if let Some(marker) = ch.pi() {
+                                    // Special characters are processing instructions in a story:
+                                    // <?ACE 18?> is "Current Page Number", which Recto writes as a
+                                    // page token. The other markers carry no text.
+                                    if marker.target == "ACE"
+                                        && marker.value.map(str::trim) == Some("18")
+                                    {
+                                        range_text.push_str("{{page}}");
+                                    }
+                                }
                             }
                         }
                         "Br" => range_text.push('\n'),
