@@ -1555,9 +1555,16 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             })
             .unwrap_or_else(|| doc.root_element());
 
-        let applied_master = spread_node
-            .attribute("AppliedMaster")
-            .filter(|&id| id != "n" && id != "kInvalidRef")
+        // InDesign writes the parent on each <Page>, not on the spread. A spread keeps one
+        // parent, so a spread whose pages use different parents keeps the first one's.
+        let applied_master = std::iter::once(spread_node)
+            .chain(
+                spread_node
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "Page"),
+            )
+            .filter_map(|n| n.attribute("AppliedMaster"))
+            .find(|&id| id != "n" && id != "kInvalidRef")
             .map(str::to_string);
 
         if is_master {
