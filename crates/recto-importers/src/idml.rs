@@ -324,6 +324,134 @@ fn is_dark_color(hex: &str) -> bool {
     (r * 0.299 + g * 0.587 + b * 0.114) < 135.0
 }
 
+/// Paragraph style properties an InDesign style sets itself or inherits through `BasedOn`.
+const PARAGRAPH_STYLE_KEYS: [&str; 11] = [
+    "AppliedFont",
+    "PointSize",
+    "Leading",
+    "AutoLeading",
+    "Justification",
+    "FillColor",
+    "FillTint",
+    "DropCapLines",
+    "FontStyle",
+    "GridAlignment",
+    "Tracking",
+];
+
+struct StyleDefinition {
+    id: String,
+    name: String,
+    parent: Option<String>,
+    own: HashMap<&'static str, String>,
+}
+
+struct ResolvedStyle {
+    id: String,
+    name: String,
+    props: HashMap<&'static str, String>,
+}
+
+/// `style` with the properties it inherits: its own values over those of the style it is based on.
+/// A cycle cannot loop: where it closes, a style keeps its own values only.
+fn resolve_style_chain(
+    index: usize,
+    defs: &[StyleDefinition],
+    by_id: &HashMap<&str, usize>,
+    memo: &mut HashMap<usize, HashMap<&'static str, String>>,
+    visiting: &mut Vec<usize>,
+) -> HashMap<&'static str, String> {
+    if let Some(done) = memo.get(&index) {
+        return done.clone();
+    }
+    if visiting.contains(&index) {
+        return defs[index].own.clone();
+    }
+    visiting.push(index);
+    let mut merged = match defs[index].parent.as_deref().and_then(|p| by_id.get(p)) {
+        Some(&parent) => resolve_style_chain(parent, defs, by_id, memo, visiting),
+        None => HashMap::new(),
+    };
+    visiting.pop();
+    merged.extend(defs[index].own.clone());
+    memo.insert(index, merged.clone());
+    merged
+}
+
+/// Every paragraph style of `Styles.xml` with its inherited properties, in document order.
+fn resolve_paragraph_styles(doc: &Document) -> Vec<ResolvedStyle> {
+    let mut defs: Vec<StyleDefinition> = Vec::new();
+    for (position, ps) in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "ParagraphStyle")
+        .enumerate()
+    {
+        let own = PARAGRAPH_STYLE_KEYS
+            .iter()
+            .filter_map(|key| {
+                child_prop(ps, key)
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .map(|value| (*key, value))
+            })
+            .collect();
+        defs.push(StyleDefinition {
+            // InDesign may write a trailing space in a style's name, and so in its Self and in
+            // every reference to it; references are trimmed the same way.
+            id: ps
+                .attribute("Self")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| format!("#anonymous-{position}")),
+            name: ps.attribute("Name").unwrap_or("").trim().to_string(),
+            parent: child_prop(ps, "BasedOn").map(|p| p.trim().to_string()),
+            own,
+        });
+    }
+    // InDesign writes BasedOn for its built-in styles without the type prefix their Self carries
+    // ("$ID/[No paragraph style]" against "ParagraphStyle/$ID/[No paragraph style]").
+    let known: HashSet<String> = defs.iter().map(|d| d.id.clone()).collect();
+    for def in &mut defs {
+        if let Some(parent) = def.parent.as_mut() {
+            if !known.contains(parent.as_str()) {
+                let prefixed = format!("ParagraphStyle/{parent}");
+                if known.contains(&prefixed) {
+                    *parent = prefixed;
+                }
+            }
+        }
+    }
+    let by_id: HashMap<&str, usize> = defs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.id.as_str(), i))
+        .collect();
+    let mut memo = HashMap::new();
+    (0..defs.len())
+        .map(|i| ResolvedStyle {
+            id: defs[i].id.clone(),
+            name: defs[i].name.clone(),
+            props: resolve_style_chain(i, &defs, &by_id, &mut memo, &mut Vec::new()),
+        })
+        .collect()
+}
+
+/// InDesign's justification values as Recto's alignment. The justified variants ("LeftJustified",
+/// "RightJustified", "CenterJustified", "FullyJustified") are all justified text; they differ in
+/// where the last line goes.
+fn indesign_alignment(value: &str) -> Option<&'static str> {
+    if value.contains("Justified") {
+        Some("justify")
+    } else if value.contains("Center") {
+        Some("center")
+    } else if value.contains("Right") {
+        Some("right")
+    } else if value.contains("Left") {
+        Some("left")
+    } else {
+        None
+    }
+}
+
 pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     if is_indd_buffer(bytes) {
         return Err(
@@ -605,36 +733,47 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             if let Ok(s_doc) = Document::parse(s_xml) {
                 let mut used_ids: HashSet<String> =
                     parsed_styles.iter().map(|s| s.id.clone()).collect();
-                for ps in s_doc
-                    .descendants()
-                    .filter(|n| n.is_element() && n.tag_name().name() == "ParagraphStyle")
-                {
-                    let Some(sid) = ps.attribute("Self") else {
-                        continue;
-                    };
-                    let name = ps.attribute("Name").unwrap_or("").trim();
-                    if name.is_empty() || name.starts_with("$ID") || name == "NormalParagraphStyle"
-                    {
+                for resolved in resolve_paragraph_styles(&s_doc) {
+                    let prop = |key: &str| resolved.props.get(key).map(String::as_str);
+                    // InDesign's [Basic Paragraph] is a real style that text uses; only the
+                    // [No paragraph style] root and the other built-ins are not.
+                    let basic = resolved.name == "$ID/NormalParagraphStyle"
+                        || resolved.name == "NormalParagraphStyle";
+                    if resolved.name.is_empty() || (resolved.name.starts_with("$ID") && !basic) {
                         continue;
                     }
-                    let pt = ps
-                        .attribute("PointSize")
+                    let name = if basic {
+                        "[Basic Paragraph]".to_string()
+                    } else {
+                        resolved.name.clone()
+                    };
+                    let pt = prop("PointSize")
                         .and_then(|s| s.parse::<f64>().ok())
                         .filter(|&v| v > 0.0)
                         .unwrap_or(10.0);
-                    let leading = child_prop(ps, "Leading")
+                    let leading = prop("Leading")
                         .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(13.0);
-                    let just = ps.attribute("Justification").unwrap_or("LeftAlign");
-                    let alignment = if just.contains("Center") {
-                        "center"
-                    } else if just.contains("Right") {
-                        "right"
-                    } else if just.contains("Just") {
-                        "justify"
-                    } else {
-                        "left"
+                        .filter(|&v| v > 0.0);
+                    // "Auto" leading is a percentage of the type size, 120 unless the style says
+                    // otherwise.
+                    let auto_leading = prop("AutoLeading")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|&v| v > 0.0);
+                    let line_height = match (leading, auto_leading) {
+                        (Some(points), _) => round2(points / pt),
+                        (None, Some(percent)) => percent / 100.0,
+                        _ => 1.2,
                     };
+                    let font_style = prop("FontStyle").unwrap_or("").to_ascii_lowercase();
+                    let bold = ["bold", "black", "heavy", "semibold", "demi"]
+                        .iter()
+                        .any(|word| font_style.contains(word));
+                    let italic = font_style.contains("italic") || font_style.contains("oblique");
+                    // Tracking is in thousandths of an em.
+                    let letter_spacing_pt = prop("Tracking")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .map(|tracking| (tracking * pt / 10.0).round() / 100.0)
+                        .unwrap_or(0.0);
                     let slug: String = name
                         .to_ascii_lowercase()
                         .chars()
@@ -649,26 +788,33 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     }
                     let style = ParagraphStyle {
                         id: final_id,
-                        name: name.into(),
-                        font_family: child_prop(ps, "AppliedFont")
-                            .unwrap_or_else(|| "serif".into()),
+                        name,
+                        font_family: prop("AppliedFont").unwrap_or("serif").to_string(),
                         font_size_pt: pt,
-                        line_height: if leading > 0.0 {
-                            round2(leading / pt)
-                        } else {
-                            1.3
+                        line_height,
+                        letter_spacing_pt,
+                        color: match prop("FillColor") {
+                            Some(fill) => resolve_idml_color(
+                                Some(fill),
+                                prop("FillTint").and_then(|s| s.parse().ok()),
+                                &colors,
+                            ),
+                            None => "#1a1a1a".into(),
                         },
-                        color: resolve_idml_color(
-                            ps.attribute("FillColor"),
-                            ps.attribute("FillTint").and_then(|s| s.parse().ok()),
-                            &colors,
-                        ),
-                        alignment: alignment.into(),
-                        snap_to_baseline: true,
-                        drop_cap_lines: ps.attribute("DropCapLines").and_then(|s| s.parse().ok()),
+                        alignment: indesign_alignment(prop("Justification").unwrap_or(""))
+                            .unwrap_or("left")
+                            .into(),
+                        // Only text set to align to the baseline grid snaps to it; InDesign's
+                        // default is not to.
+                        snap_to_baseline: prop("GridAlignment").is_some_and(|g| g != "None"),
+                        drop_cap_lines: prop("DropCapLines")
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .filter(|&lines| lines > 0),
+                        bold: bold.then_some(true),
+                        italic: italic.then_some(true),
                         ..Default::default()
                     };
-                    style_refs.insert(sid.into(), style.clone());
+                    style_refs.insert(resolved.id.clone(), style.clone());
                     parsed_styles.push(style);
                 }
             }
@@ -720,14 +866,17 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
         let mut color = None;
         let mut grep_styles = Vec::new();
 
-        for pr in doc
+        let paragraph_ranges: Vec<Node> = doc
             .descendants()
             .filter(|n| n.is_element() && n.tag_name().name() == "ParagraphStyleRange")
-        {
-            let applied_p = pr.attribute("AppliedParagraphStyle");
+            .collect();
+        for (range_index, pr) in paragraph_ranges.iter().copied().enumerate() {
+            // Style names may end in a space. Styles are keyed by their trimmed Self, so the
+            // reference is trimmed too.
+            let applied_p = pr.attribute("AppliedParagraphStyle").map(str::trim);
             let matched_ps = applied_p.and_then(|ap| {
                 style_refs.get(ap).or_else(|| {
-                    let clean = ap.trim_start_matches("ParagraphStyle/");
+                    let clean = ap.trim_start_matches("ParagraphStyle/").trim();
                     parsed_styles
                         .iter()
                         .find(|s| s.name.eq_ignore_ascii_case(clean))
@@ -736,26 +885,16 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             if style_id.is_none() {
                 style_id = matched_ps.map(|s| s.id.clone());
             }
-            if let Some(just) = pr.attribute("Justification") {
-                alignment = Some(
-                    if just.contains("Center") {
-                        "center"
-                    } else if just.contains("Right") {
-                        "right"
-                    } else if just.contains("Just") {
-                        "justify"
-                    } else {
-                        "left"
-                    }
-                    .to_string(),
-                );
+            if let Some(found) = pr.attribute("Justification").and_then(indesign_alignment) {
+                alignment = Some(found.to_string());
             }
 
             let mut runs: Vec<StoryRun> = Vec::new();
-            for cr in pr
+            let character_ranges: Vec<Node> = pr
                 .descendants()
                 .filter(|n| n.is_element() && n.tag_name().name() == "CharacterStyleRange")
-            {
+                .collect();
+            for (character_index, cr) in character_ranges.iter().copied().enumerate() {
                 let cr_pt = cr
                     .attribute("PointSize")
                     .and_then(|s| s.parse::<f64>().ok())
@@ -791,8 +930,19 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 for node in cr.descendants().filter(|n| n.is_element()) {
                     match node.tag_name().name() {
                         "Content" => {
-                            for ch in node.children().filter(|c| c.is_text()) {
-                                range_text.push_str(ch.text().unwrap_or(""));
+                            for ch in node.children() {
+                                if ch.is_text() {
+                                    range_text.push_str(ch.text().unwrap_or(""));
+                                } else if let Some(marker) = ch.pi() {
+                                    // Special characters are processing instructions in a story:
+                                    // <?ACE 18?> is "Current Page Number", which Recto writes as a
+                                    // page token. The other markers carry no text.
+                                    if marker.target == "ACE"
+                                        && marker.value.map(str::trim) == Some("18")
+                                    {
+                                        range_text.push_str("{{page}}");
+                                    }
+                                }
                             }
                         }
                         "Br" => range_text.push('\n'),
@@ -831,7 +981,17 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     }
                 }
 
-                for (seg_idx, seg) in range_text.split('\n').enumerate() {
+                // InDesign ends each paragraph's range with a <Br/>, which is the paragraph break
+                // and not a line break of its own; the paragraph is closed below. (The last
+                // paragraph of a story has none.)
+                let ends_paragraph = range_text.ends_with('\n')
+                    && character_index + 1 == character_ranges.len()
+                    && range_index + 1 < paragraph_ranges.len();
+                let segments: Vec<&str> = range_text.split('\n').collect();
+                for (seg_idx, seg) in segments.iter().copied().enumerate() {
+                    if ends_paragraph && seg_idx + 1 == segments.len() {
+                        continue;
+                    }
                     if seg_idx > 0 {
                         let flushed = if runs.is_empty() {
                             vec![StoryRun::default()]
