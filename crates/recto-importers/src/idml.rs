@@ -330,7 +330,7 @@ fn is_dark_color(hex: &str) -> bool {
 }
 
 /// Paragraph style properties an InDesign style sets itself or inherits through `BasedOn`.
-const PARAGRAPH_STYLE_KEYS: [&str; 11] = [
+const PARAGRAPH_STYLE_KEYS: [&str; 13] = [
     "AppliedFont",
     "PointSize",
     "Leading",
@@ -342,6 +342,8 @@ const PARAGRAPH_STYLE_KEYS: [&str; 11] = [
     "FontStyle",
     "GridAlignment",
     "Tracking",
+    "Hyphenation",
+    "AppliedLanguage",
 ];
 
 struct StyleDefinition {
@@ -443,6 +445,26 @@ fn resolve_paragraph_styles(doc: &Document) -> Vec<ResolvedStyle> {
 /// InDesign's justification values as Recto's alignment. The justified variants ("LeftJustified",
 /// "RightJustified", "CenterJustified", "FullyJustified") are all justified text; they differ in
 /// where the last line goes.
+/// The language tag Recto's composer understands for an InDesign language name
+/// (`$ID/Russian`, `$ID/English: UK`, `[No Language]`), or `None` for one it has no tag for.
+fn indesign_language(value: &str) -> Option<&'static str> {
+    let name = value.trim().trim_start_matches("$ID/");
+    let (family, variant) = name
+        .split_once(':')
+        .map_or((name, ""), |(f, v)| (f, v.trim()));
+    match family.trim() {
+        "[No Language]" => Some("zxx"),
+        "Russian" => Some("ru"),
+        "Ukrainian" => Some("uk"),
+        "Hebrew" => Some("he"),
+        "German" => Some("de"),
+        "French" => Some("fr"),
+        "English" if variant.eq_ignore_ascii_case("UK") => Some("en-GB"),
+        "English" => Some("en-US"),
+        _ => None,
+    }
+}
+
 fn indesign_alignment(value: &str) -> Option<&'static str> {
     if value.contains("Justified") {
         Some("justify")
@@ -817,6 +839,10 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                             .filter(|&lines| lines > 0),
                         bold: bold.then_some(true),
                         italic: italic.then_some(true),
+                        hyphenate: prop("Hyphenation").map(|v| v == "true"),
+                        language: prop("AppliedLanguage")
+                            .and_then(indesign_language)
+                            .map(str::to_string),
                         ..Default::default()
                     };
                     style_refs.insert(resolved.id.clone(), style.clone());
