@@ -173,6 +173,9 @@ struct PageSpreadBox {
     page_number: u32,
     spread_left: f64,
     spread_right: f64,
+    /// Top edge of the page in spread coordinates. InDesign puts the vertical
+    /// origin of a spread at the middle of its pages, so this is usually negative.
+    spread_top: f64,
     width_mm: f64,
     height_mm: f64,
     side: String,
@@ -200,7 +203,7 @@ fn parse_spread_pages(
         } else {
             id
         };
-        let [a, _b, _c, d, tx, _ty] = parse_transform(p.attribute("ItemTransform"));
+        let [a, _b, _c, d, tx, ty] = parse_transform(p.attribute("ItemTransform"));
         let gb: Vec<f64> = p
             .attribute("GeometricBounds")
             .unwrap_or("0 0 841.89 595.28")
@@ -214,7 +217,7 @@ fn parse_spread_pages(
         };
         let l = (a * x1 + tx).min(a * x2 + tx);
         let r = (a * x1 + tx).max(a * x2 + tx);
-        let _h_pt = (d * (y2 - y1)).abs().max(10.0);
+        let top = (d * y1 + ty).min(d * y2 + ty);
         let side = if facing_pages {
             if page_nodes.len() == 1 {
                 if p_num.is_multiple_of(2) {
@@ -235,6 +238,7 @@ fn parse_spread_pages(
             page_number: p_num,
             spread_left: l,
             spread_right: r,
+            spread_top: top,
             width_mm: round1((x2 - x1).abs().max(default_w_pt.min(10.0)) * PT_TO_MM),
             height_mm: round1((y2 - y1).abs().max(default_h_pt.min(10.0)) * PT_TO_MM),
             side: side.into(),
@@ -246,6 +250,7 @@ fn parse_spread_pages(
             page_number: start_page,
             spread_left: 0.0,
             spread_right: default_w_pt,
+            spread_top: 0.0,
             width_mm: default_w_mm,
             height_mm: default_h_mm,
             side: if facing_pages { "right" } else { "single" }.into(),
@@ -1114,7 +1119,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             (
                 p,
                 round1((sx - p.spread_left) * PT_TO_MM),
-                round1(sy * PT_TO_MM),
+                round1((sy - p.spread_top) * PT_TO_MM),
             )
         };
 
@@ -1550,9 +1555,16 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             })
             .unwrap_or_else(|| doc.root_element());
 
-        let applied_master = spread_node
-            .attribute("AppliedMaster")
-            .filter(|&id| id != "n" && id != "kInvalidRef")
+        // InDesign writes the parent on each <Page>, not on the spread. A spread keeps one
+        // parent, so a spread whose pages use different parents keeps the first one's.
+        let applied_master = std::iter::once(spread_node)
+            .chain(
+                spread_node
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "Page"),
+            )
+            .filter_map(|n| n.attribute("AppliedMaster"))
+            .find(|&id| id != "n" && id != "kInvalidRef")
             .map(str::to_string);
 
         if is_master {
