@@ -48,6 +48,10 @@ fn with_footnote(before: &str, note: &str, after: &str) -> String {
 
 /// One page with a frame per story, stacked from the top in the order given.
 fn book(stories: &[(&str, String)]) -> Vec<u8> {
+    book_with(stories, &[])
+}
+
+fn book_with(stories: &[(&str, String)], resources: &[(&str, &str)]) -> Vec<u8> {
     let frames: String = stories
         .iter()
         .enumerate()
@@ -76,6 +80,9 @@ fn book(stories: &[(&str, String)]) -> Vec<u8> {
         ),
         ("Spreads/Spread_one.xml".to_string(), spread),
     ];
+    for (name, text) in resources {
+        entries.push((name.to_string(), text.to_string()));
+    }
     for (id, body) in stories {
         entries.push((
             format!("Stories/Story_{id}.xml"),
@@ -170,4 +177,47 @@ fn leaves_editorial_notes_out() {
     let project = parse_idml_package(&book(&[("body", story.to_string())])).unwrap();
     assert_eq!(frame(&project, "body").text, "Visible text.");
     assert!(project.settings.footnotes.is_empty());
+}
+
+#[test]
+fn takes_the_note_style_and_rule_from_the_footnote_options() {
+    let styles = r#"<idPkg:Styles xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+  <RootParagraphStyleGroup>
+    <ParagraphStyle Self="ParagraphStyle/Footnote" Name="Footnote" PointSize="9">
+      <Properties><AppliedFont type="string">Arial</AppliedFont></Properties>
+    </ParagraphStyle>
+  </RootParagraphStyleGroup>
+</idPkg:Styles>"#;
+    let preferences = r#"<idPkg:Preferences xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+  <FootnoteOption FootnoteTextStyle="ParagraphStyle/Footnote" RuleOn="true"
+    RuleLineWeight="0.75" RuleWidth="141.73228346456693"/>
+</idPkg:Preferences>"#;
+    let project = parse_idml_package(&book_with(
+        &[("body", with_footnote("Coffee", "a note", "."))],
+        &[
+            ("Resources/Styles.xml", styles),
+            ("Resources/Preferences.xml", preferences),
+        ],
+    ))
+    .unwrap();
+    let settings = project.settings.footnote_settings.as_ref().unwrap();
+    assert_eq!(settings.font_family.as_deref(), Some("Arial"));
+    assert_eq!(settings.font_size_pt, Some(9.0));
+    // 141.73 pt is 50 mm.
+    assert_eq!(settings.separator_rule_width_mm, Some(50.0));
+    assert_eq!(settings.separator_rule_thickness_pt, Some(0.75));
+}
+
+#[test]
+fn turns_the_rule_off_when_indesign_has_none() {
+    let preferences = r#"<idPkg:Preferences xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+  <FootnoteOption RuleOn="false" RuleLineWeight="1" RuleWidth="72"/>
+</idPkg:Preferences>"#;
+    let project = parse_idml_package(&book_with(
+        &[("body", with_footnote("Coffee", "a note", "."))],
+        &[("Resources/Preferences.xml", preferences)],
+    ))
+    .unwrap();
+    let settings = project.settings.footnote_settings.as_ref().unwrap();
+    assert_eq!(settings.separator_rule_width_mm, Some(0.0));
 }

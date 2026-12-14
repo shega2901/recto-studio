@@ -8,9 +8,9 @@ use recto_core::model::defaults::{
     default_master_spreads, default_paragraph_styles, initial_editorial_state,
 };
 use recto_core::model::types::{
-    default_layers, BezierNode, CanvasElement, Footnote, GradientStop, GrepStyleRule, ImageElement,
-    Layer, MasterSpread, Page, ParagraphStyle, Point, ProjectState, ShapeElement, Spread,
-    StoryContent, StoryParagraph, StoryRun, TextElement, VectorPathElement,
+    default_layers, BezierNode, CanvasElement, Footnote, FootnoteSettings, GradientStop,
+    GrepStyleRule, ImageElement, Layer, MasterSpread, Page, ParagraphStyle, Point, ProjectState,
+    ShapeElement, Spread, StoryContent, StoryParagraph, StoryRun, TextElement, VectorPathElement,
 };
 use recto_core::story::story_text;
 
@@ -576,6 +576,45 @@ fn number_notes(spreads: &mut [Spread], notes: Vec<Footnote>) -> Vec<Footnote> {
         .collect();
     out.sort_by_key(|note| note.number);
     out
+}
+
+/// The footnote text style and separator rule of a document, from its `FootnoteOption`.
+fn footnote_option(
+    preferences: &str,
+    style_refs: &HashMap<String, ParagraphStyle>,
+) -> Option<FootnoteSettings> {
+    let doc = Document::parse(preferences).ok()?;
+    let option = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "FootnoteOption")?;
+    let pt = |name: &str| {
+        option
+            .attribute(name)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+    };
+    let text_style = option
+        .attribute("FootnoteTextStyle")
+        .and_then(|id| style_refs.get(id.trim()));
+    let rule_on = option.attribute("RuleOn") != Some("false");
+    Some(FootnoteSettings {
+        // "serif" is what a style gets when it names no font of its own.
+        font_family: text_style
+            .map(|s| s.font_family.clone())
+            .filter(|f| f != "serif"),
+        font_size_pt: text_style.map(|s| s.font_size_pt),
+        separator_rule_width_mm: if rule_on {
+            pt("RuleWidth").map(|w| round1(w * PT_TO_MM))
+        } else {
+            Some(0.0)
+        },
+        separator_rule_thickness_pt: if rule_on {
+            pt("RuleLineWeight")
+        } else {
+            Some(0.0)
+        },
+        ..Default::default()
+    })
 }
 
 pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
@@ -1802,6 +1841,24 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     project.selected_element_id = None;
     project.selected_element_ids.clear();
     project.settings.footnotes = number_notes(&mut project.spreads, notes);
+    if let Some(option) = files
+        .get("Resources/Preferences.xml")
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|xml| footnote_option(xml, &style_refs))
+    {
+        let settings = project
+            .settings
+            .footnote_settings
+            .get_or_insert_with(Default::default);
+        settings.font_family = option.font_family.or(settings.font_family.take());
+        settings.font_size_pt = option.font_size_pt.or(settings.font_size_pt);
+        settings.separator_rule_width_mm = option
+            .separator_rule_width_mm
+            .or(settings.separator_rule_width_mm);
+        settings.separator_rule_thickness_pt = option
+            .separator_rule_thickness_pt
+            .or(settings.separator_rule_thickness_pt);
+    }
 
     Ok(project)
 }
