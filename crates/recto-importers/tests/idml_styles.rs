@@ -27,7 +27,8 @@ const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <idPkg:Styles xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
   <RootParagraphStyleGroup>
     <ParagraphStyle Self="ParagraphStyle/$ID/[No paragraph style]" Name="$ID/[No paragraph style]" PointSize="12"
-      Leading="Auto" AutoLeading="120" GridAlignment="None" FontStyle="Regular" Tracking="0">
+      Leading="Auto" AutoLeading="120" GridAlignment="None" FontStyle="Regular" Tracking="0"
+      Hyphenation="true" AppliedLanguage="$ID/Russian">
       <Properties><AppliedFont type="string">Minion Pro</AppliedFont></Properties>
     </ParagraphStyle>
     <ParagraphStyle Self="ParagraphStyle/$ID/NormalParagraphStyle" Name="$ID/NormalParagraphStyle">
@@ -36,7 +37,7 @@ const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <ParagraphStyle Self="ParagraphStyle/Text" Name="Text" AutoLeading="130" Justification="LeftJustified">
       <Properties><BasedOn type="string">$ID/[No paragraph style]</BasedOn><AppliedFont type="string">Arial</AppliedFont></Properties>
     </ParagraphStyle>
-    <ParagraphStyle Self="ParagraphStyle/Story" Name="Story" FontStyle="Bold" PointSize="18" Justification="CenterAlign" Tracking="50">
+    <ParagraphStyle Self="ParagraphStyle/Story" Name="Story" Hyphenation="false" FontStyle="Bold" PointSize="18" Justification="CenterAlign" Tracking="50">
       <Properties><BasedOn type="string">$ID/[No paragraph style]</BasedOn><AppliedFont type="string">Arial</AppliedFont></Properties>
     </ParagraphStyle>
     <ParagraphStyle Self="ParagraphStyle/Subtitle" Name="Subtitle" FontStyle="Bold Italic" PointSize="13">
@@ -46,7 +47,7 @@ const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
       <Properties><BasedOn type="string">$ID/[No paragraph style]</BasedOn><AppliedFont type="string">Arial</AppliedFont></Properties>
     </ParagraphStyle>
     <ParagraphStyle Self="ParagraphStyle/Hebrew" Name="Text Hebrew" Justification="RightJustified">
-      <Properties><BasedOn type="string">$ID/[No paragraph style]</BasedOn></Properties>
+      <Properties><BasedOn type="string">$ID/[No paragraph style]</BasedOn><AppliedLanguage type="string">$ID/Hebrew</AppliedLanguage></Properties>
     </ParagraphStyle>
     <ParagraphStyle Self="ParagraphStyle/Gridded" Name="Gridded" GridAlignment="AlignBaseline" Leading="14">
       <Properties><BasedOn type="string">ParagraphStyle/Text</BasedOn></Properties>
@@ -273,4 +274,28 @@ fn reads_the_current_page_number_marker_as_a_page_token() {
         .unwrap();
     // "Current Page Number" is a processing instruction in the story; other markers carry no text.
     assert_eq!(frame.text.trim(), "Running head {{page}}");
+}
+
+#[test]
+fn carries_the_language_and_hyphenation_of_a_paragraph_style() {
+    let project = parse_idml_package(&default_book()).unwrap();
+    // Both are inherited from the root style: Russian, hyphenation on.
+    let text = style(&project, "Text");
+    assert_eq!(text.language.as_deref(), Some("ru"));
+    assert_eq!(text.hyphenate, Some(true));
+    // A style may switch hyphenation off, and set its own language (here as a property child).
+    assert_eq!(style(&project, "Story").hyphenate, Some(false));
+    assert_eq!(
+        style(&project, "Text Hebrew").language.as_deref(),
+        Some("he")
+    );
+}
+
+#[test]
+fn the_real_document_is_set_in_russian_with_hyphenation() {
+    let bytes = include_bytes!("fixtures/idml/layout-cases.idml");
+    let project = parse_idml_package(bytes).unwrap();
+    let text = style(&project, "Text");
+    assert_eq!(text.language.as_deref(), Some("ru"));
+    assert_eq!(text.hyphenate, Some(true));
 }
