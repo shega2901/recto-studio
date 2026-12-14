@@ -40,6 +40,10 @@ pub struct StorySegment {
     pub style: RunStyle,
 }
 
+/// Narrowest word space a justified line may use, as a share of the font's space.
+/// InDesign calls this the minimum word spacing; 85 % is a common book setting.
+const JUSTIFY_MIN_WORD_SPACE: f64 = 0.85;
+
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
@@ -436,6 +440,10 @@ fn compose_story_with_breaks(
         let mut avail_w = width;
         let mut inset = 0.0_f64;
         let drop_cap = std::cell::Cell::new(None::<(usize, f64, f64)>);
+        let justified = pstyle.alignment.as_deref().unwrap_or(&frame.alignment) == "justify";
+        // How much the word spaces already on this line may shrink in a justified paragraph.
+        let line_shrink = std::cell::Cell::new(0.0_f64);
+        let room = || if justified { line_shrink.get() } else { 0.0 };
 
         let pitch = if pstyle
             .snap_to_baseline
@@ -571,21 +579,34 @@ fn compose_story_with_breaks(
                     "center" => (*avail_w - *line_w - leading_hang + trailing_hang) / 2.0,
                     _ => -leading_hang,
                 };
-                let spaces: usize = if align == "justify"
-                    && !last
-                    && *line_w < *avail_w + leading_hang + trailing_hang
-                {
-                    segs.iter().map(|s| s.text.matches(' ').count()).sum()
-                } else {
-                    0
+                // Spaces at the end of a line hang outside the measure: they are neither
+                // stretched nor counted, so the last word meets the right edge.
+                let is_space = |s: &StorySegment| {
+                    !s.text.is_empty() && s.text.chars().all(char::is_whitespace)
                 };
-                let extra = if align == "justify" && !last && spaces > 0 {
-                    (*avail_w - *line_w + leading_hang + trailing_hang).max(0.0) / spaces as f64
+                let trailing = segs.iter().rev().take_while(|s| is_space(s)).count();
+                let interior = &segs[..segs.len() - trailing];
+                let set_w = *line_w
+                    - segs[segs.len() - trailing..]
+                        .iter()
+                        .map(|s| s.width)
+                        .sum::<f64>();
+                let spaces: usize = interior.iter().map(|s| s.text.matches(' ').count()).sum();
+                let room_w = *avail_w + leading_hang + trailing_hang - set_w;
+                // A justified line is stretched to the measure; any line set with
+                // shrunk spaces (the last one too) is squeezed back inside it.
+                let extra = if align == "justify" && spaces > 0 && (!last || room_w < 0.0) {
+                    let shrinkable: f64 = interior
+                        .iter()
+                        .filter(|s| s.text.chars().all(|c| c == ' '))
+                        .map(|s| s.width * (1.0 - JUSTIFY_MIN_WORD_SPACE))
+                        .sum();
+                    (room_w / spaces as f64).max(-shrinkable / spaces as f64)
                 } else {
                     0.0
                 };
                 for seg in segs.iter() {
-                    if extra > 0.0 && seg.text.contains(' ') {
+                    if extra != 0.0 && seg.text.contains(' ') {
                         let mut local = 0.0_f64;
                         let mut buf = String::new();
                         let flush_buf =
@@ -657,6 +678,7 @@ fn compose_story_with_breaks(
             *y += *line_h;
             *consumed_out = offset_now;
             segs.clear();
+            line_shrink.set(0.0);
             *has_text = false;
             *line_w = 0.0;
             *line_start = offset_now;
@@ -884,7 +906,7 @@ fn compose_story_with_breaks(
 
                 let mut tok_w = measure_run(fonts, token, &run_style);
                 if !cjk && pstyle.hyphenate && token.chars().all(char::is_alphabetic) {
-                    while tok_w > avail_w - line_width + 1e-4 {
+                    while tok_w > avail_w + room() - line_width + 1e-4 {
                         let syllables = hyphenate_language(token, pstyle.language.as_deref());
                         let mut prefix = String::new();
                         let mut fitting = None;
@@ -893,7 +915,7 @@ fn compose_story_with_breaks(
                             prefix.push('-');
                             let width = measure_run(fonts, &prefix, &run_style);
                             prefix.pop();
-                            if width <= avail_w - line_width {
+                            if width <= avail_w + room() - line_width {
                                 fitting = Some((prefix.len(), width));
                             }
                         }
@@ -996,7 +1018,7 @@ fn compose_story_with_breaks(
                 let tok_ws = token.chars().all(char::is_whitespace);
                 if !cjk
                     && line_width > 0.0
-                    && (line_width + tok_w > avail_w
+                    && (line_width + tok_w > avail_w + room()
                         || planned_breaks
                             .binary_search(&(offset - paragraph_start))
                             .is_ok())
@@ -1061,9 +1083,11 @@ fn compose_story_with_breaks(
                     } else {
                         measure_run(fonts, part, &run_style)
                     };
+                    let is_space = !part.is_empty() && part.chars().all(|c| c == ' ');
                     if !cjk
                         && line_width > 0.0
-                        && line_width + w > avail_w + 1e-4
+                        && line_width + w > avail_w + room() + 1e-4
+                        && !(justified && is_space)
                         && (!flush(
                             false,
                             &mut has_text,
@@ -1114,6 +1138,9 @@ fn compose_story_with_breaks(
                     }
                     has_text = true;
                     line_width += w;
+                    if justified && is_space {
+                        line_shrink.set(line_shrink.get() + w * (1.0 - JUSTIFY_MIN_WORD_SPACE));
+                    }
                     offset += part.chars().count();
                     line_height = line_height.max(run_style.font_size_pt * PT_TO_MM * leading);
                 }
@@ -2640,5 +2667,129 @@ mod tests {
                 .map(|frame| frame.start..frame.end)
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod justify_tests {
+    use super::*;
+    use crate::fonts::fallback_measure_mm;
+
+    const PT: f64 = 10.0;
+
+    // Built-in metrics only, so the results do not depend on installed fonts.
+    fn w(text: &str) -> f64 {
+        fallback_measure_mm(text, PT)
+    }
+
+    /// Twelve equal words in two runs (two runs keep the balanced pre-pass out of the way).
+    fn compose(width: f64, alignment: &str) -> StoryCompositionResult {
+        let paragraph = StoryParagraph {
+            runs: vec![
+                StoryRun {
+                    text: "aaaa aaaa aaaa aaaa aaaa aaaa ".into(),
+                    ..Default::default()
+                },
+                StoryRun {
+                    text: "aaaa aaaa aaaa aaaa aaaa aaaa".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let frame = TextElement {
+            width,
+            height: 200.0,
+            padding_mm: 0.0,
+            font_size_pt: PT,
+            letter_spacing_pt: 0.0,
+            line_height: 1.2,
+            alignment: alignment.into(),
+            ..Default::default()
+        };
+        layout_story_paragraphs(
+            &[paragraph],
+            &frame,
+            &[],
+            &[],
+            &FontManager::new(),
+            0.0,
+            &StoryLayoutOptions::default(),
+        )
+    }
+
+    fn words(line: &StoryLine) -> Vec<&StorySegment> {
+        line.segments
+            .iter()
+            .filter(|s| !s.text.trim().is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn justified_lines_shrink_word_spaces_to_take_one_more_word() {
+        let (word, space) = (w("aaaa"), w(" "));
+        let natural_five = 5.0 * word + 4.0 * space;
+        // Five words fit only when their four spaces shrink by about half the allowance.
+        let width = natural_five - 4.0 * space * (1.0 - JUSTIFY_MIN_WORD_SPACE) / 2.0;
+
+        let left = compose(width, "left");
+        assert_eq!(
+            words(&left.lines[0]).len(),
+            4,
+            "ragged text keeps the full space"
+        );
+
+        let justified = compose(width, "justify");
+        assert!(!justified.overset);
+        let first = words(&justified.lines[0]);
+        assert_eq!(first.len(), 5);
+        let right = first.last().map(|s| s.x + s.width).unwrap();
+        assert!(
+            (right - width).abs() < 1e-6,
+            "right edge {right} != {width}"
+        );
+        for pair in first.windows(2) {
+            let gap = pair[1].x - (pair[0].x + pair[0].width);
+            assert!(gap < space, "the space is narrowed");
+            assert!(
+                gap >= space * JUSTIFY_MIN_WORD_SPACE - 1e-6,
+                "not below the minimum"
+            );
+        }
+        // The text never leaves the frame, the last line included.
+        for line in &justified.lines {
+            for s in words(line) {
+                assert!(s.x + s.width <= width + 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn stretched_justified_lines_end_at_the_right_edge() {
+        let (word, space) = (w("aaaa"), w(" "));
+        let width = 4.0 * word + 3.0 * space + 0.9 * space;
+        let result = compose(width, "justify");
+        let full: Vec<_> = result.lines[..result.lines.len() - 1].iter().collect();
+        assert!(!full.is_empty());
+        for line in full {
+            let last = words(line).last().map(|s| s.x + s.width).unwrap();
+            assert!(
+                (last - width).abs() < 1e-6,
+                "line ends at {last}, not {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_space_that_does_not_fit_hangs_instead_of_starting_the_next_line() {
+        let (word, space) = (w("aaaa"), w(" "));
+        // Four words fill the measure; the space after them has no room.
+        let width = 4.0 * word + 3.0 * space + 1e-3;
+        let result = compose(width, "justify");
+        assert!(result.lines.len() >= 3);
+        for line in &result.lines {
+            let first = line.segments.first().unwrap();
+            assert!(!first.text.trim().is_empty(), "a line starts with a space");
+        }
     }
 }
