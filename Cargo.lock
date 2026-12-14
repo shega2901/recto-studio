@@ -3176,6 +3176,7 @@ dependencies = [
  "hayro",
  "image",
  "recto-core",
+ "recto-importers",
  "recto-layout",
  "regex",
  "serde",

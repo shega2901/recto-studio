@@ -19,3 +19,6 @@ skrifa.workspace = true
 subsetter.workspace = true
 hayro.workspace = true
 regex.workspace = true
+
+[dev-dependencies]
+recto-importers = { path = "../recto-importers" }
