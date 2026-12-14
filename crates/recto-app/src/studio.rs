@@ -3414,6 +3414,101 @@ impl StudioSession {
         Ok(())
     }
 
+    /// Replaces the text of a footnote. The note is copy, so an editorially locked frame may
+    /// still change it.
+    pub(crate) fn set_footnote_text(&mut self, note_id: &str, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("Enter the footnote text, or delete the footnote.".into());
+        }
+        let index = self.footnote_index(note_id)?;
+        if let Some(frame_id) = self.state.settings.footnotes[index].element_id.clone() {
+            if self.active_frame(&frame_id).is_some_and(|frame| {
+                !crate::canvas::element_is_selectable(frame, &self.state.layers)
+            }) {
+                return Err("Unlock the frame before editing its footnote.".into());
+            }
+        }
+        if self.state.settings.footnotes[index].text == text {
+            return Ok(());
+        }
+        self.state.settings.footnotes[index].text = text.to_owned();
+        self.commit_mutation("Edited footnote.");
+        Ok(())
+    }
+
+    /// Removes a footnote and its reference from every frame of the story, and numbers the
+    /// remaining notes again from 1.
+    pub(crate) fn delete_footnote(&mut self, note_id: &str) -> Result<(), String> {
+        let index = self.footnote_index(note_id)?;
+        if let Some(frame_id) = self.state.settings.footnotes[index].element_id.clone() {
+            if self.active_frame(&frame_id).is_some()
+                && !self.active_frame_layout_editable(&frame_id)
+            {
+                return Err("Unlock the frame before deleting its footnote.".into());
+            }
+        }
+        self.state.settings.footnotes.remove(index);
+        let mut order: Vec<usize> = (0..self.state.settings.footnotes.len()).collect();
+        order.sort_by_key(|&i| self.state.settings.footnotes[i].number);
+        let mut renumbered: HashMap<String, (u32, u32)> = HashMap::new();
+        for (position, i) in order.into_iter().enumerate() {
+            let note = &mut self.state.settings.footnotes[i];
+            let number = position as u32 + 1;
+            renumbered.insert(note.id.clone(), (note.number, number));
+            note.number = number;
+        }
+        for spread in &mut self.state.spreads {
+            for element in &mut spread.elements {
+                let CanvasElement::Text(frame) = element else {
+                    continue;
+                };
+                let mut changed = false;
+                for content in [&mut frame.story_content, &mut frame.text_content]
+                    .into_iter()
+                    .flatten()
+                {
+                    for paragraph in &mut content.paragraphs {
+                        let before = paragraph.runs.len();
+                        paragraph
+                            .runs
+                            .retain(|run| run.note_id.as_deref() != Some(note_id));
+                        changed |= paragraph.runs.len() != before;
+                        for run in &mut paragraph.runs {
+                            let Some((old, new)) =
+                                run.note_id.as_ref().and_then(|id| renumbered.get(id))
+                            else {
+                                continue;
+                            };
+                            // Only a reference that shows its number follows the new one.
+                            if old != new && run.text == old.to_string() {
+                                run.text = new.to_string();
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    let content = recto_core::references::content_of(frame);
+                    frame.text = recto_core::story::story_text(&content);
+                    frame.raw_story_text =
+                        frame.raw_story_text.as_ref().map(|_| frame.text.clone());
+                }
+            }
+        }
+        self.commit_mutation("Deleted footnote.");
+        Ok(())
+    }
+
+    fn footnote_index(&self, note_id: &str) -> Result<usize, String> {
+        self.state
+            .settings
+            .footnotes
+            .iter()
+            .position(|note| note.id == note_id)
+            .ok_or_else(|| "The footnote no longer exists.".into())
+    }
+
     /// Returns whether only one frame on the active spread changed.
     pub(crate) fn edit_text_content(
         &mut self,
@@ -4544,6 +4639,78 @@ mod history_tests {
         assert!(studio.undo());
         assert!(studio.state.settings.footnotes.is_empty());
         assert!(studio.redo());
+        assert_eq!(studio.state.settings.footnotes.len(), 1);
+    }
+
+    fn text_of(studio: &StudioSession, id: &str) -> String {
+        match studio
+            .active_spread()
+            .unwrap()
+            .elements
+            .iter()
+            .find(|element| element.id() == id)
+            .unwrap()
+        {
+            CanvasElement::Text(frame) => frame.text.clone(),
+            _ => panic!("expected text frame"),
+        }
+    }
+
+    #[test]
+    fn footnote_text_can_be_edited_and_undone() {
+        let mut studio = StudioSession::default();
+        let id = studio
+            .add_text_frame(20.0, 20.0, 100.0, 80.0, "A source")
+            .unwrap();
+        studio.append_footnote(&id, "Draft.").unwrap();
+        let note_id = studio.state.settings.footnotes[0].id.clone();
+        studio
+            .set_footnote_text(&note_id, "  The source details. ")
+            .unwrap();
+        assert_eq!(
+            studio.state.settings.footnotes[0].text,
+            "The source details."
+        );
+        assert!(studio.set_footnote_text(&note_id, "   ").is_err());
+        assert!(studio.undo());
+        assert_eq!(studio.state.settings.footnotes[0].text, "Draft.");
+    }
+
+    #[test]
+    fn deleting_a_footnote_removes_its_reference_and_renumbers_the_rest() {
+        let mut studio = StudioSession::default();
+        let id = studio
+            .add_text_frame(20.0, 20.0, 100.0, 80.0, "A source")
+            .unwrap();
+        studio.append_footnote(&id, "First.").unwrap();
+        studio.append_footnote(&id, "Second.").unwrap();
+        assert_eq!(text_of(&studio, &id), "A source12");
+        let first = studio.state.settings.footnotes[0].id.clone();
+        studio.delete_footnote(&first).unwrap();
+
+        let notes = &studio.state.settings.footnotes;
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].number, notes[0].text.as_str()), (1, "Second."));
+        assert_eq!(text_of(&studio, &id), "A source1");
+
+        assert!(studio.undo());
+        assert_eq!(studio.state.settings.footnotes.len(), 2);
+        assert_eq!(text_of(&studio, &id), "A source12");
+    }
+
+    #[test]
+    fn a_locked_frame_keeps_its_footnote() {
+        use crate::canvas::FrameLock;
+        let mut studio = StudioSession::default();
+        let id = studio
+            .add_text_frame(20.0, 20.0, 100.0, 80.0, "A source")
+            .unwrap();
+        studio.append_footnote(&id, "Note.").unwrap();
+        let note_id = studio.state.settings.footnotes[0].id.clone();
+        studio.set_frame_lock(&id, FrameLock::Editorial);
+        // The note is copy: an editorial lock allows a correction but not a deletion.
+        studio.set_footnote_text(&note_id, "Corrected.").unwrap();
+        assert!(studio.delete_footnote(&note_id).is_err());
         assert_eq!(studio.state.settings.footnotes.len(), 1);
     }
 

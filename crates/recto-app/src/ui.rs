@@ -500,6 +500,8 @@ pub struct StudioApp {
     text_fit: Option<PendingTextFit>,
     font_import: Option<PendingFontImport>,
     footnote_draft: Option<(u64, String, String)>,
+    /// A footnote being corrected: document generation, note id and the text typed so far.
+    footnote_edit: Option<(u64, String, String)>,
     linked_edit: Option<PendingLinkedEdit>,
     ui_context: Option<egui::Context>,
     project_save: Option<ProjectSave>,
@@ -570,6 +572,7 @@ impl StudioApp {
             text_fit: None,
             font_import: None,
             footnote_draft: None,
+            footnote_edit: None,
             linked_edit: None,
             ui_context: None,
             project_save: None,
@@ -3022,12 +3025,40 @@ impl StudioApp {
         });
         Self::property_group(ui, "Footnotes", false, |ui| {
             let notes = &self.session.state.settings.footnotes;
+            let mut edit = None;
+            let mut delete = None;
             for note in notes
                 .iter()
                 .filter(|note| note.element_id.as_deref() == Some(id))
             {
-                ui.add(egui::Label::new(format!("{}. {}", note.number, note.text)).truncate())
-                    .on_hover_text(&note.text);
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("Delete")
+                        .on_hover_text("Delete this footnote and its number in the text.")
+                        .clicked()
+                    {
+                        delete = Some(note.id.clone());
+                    }
+                    if ui
+                        .small_button("Edit…")
+                        .on_hover_text("Correct the footnote text.")
+                        .clicked()
+                    {
+                        edit = Some((note.id.clone(), note.text.clone()));
+                    }
+                    ui.add(egui::Label::new(format!("{}. {}", note.number, note.text)).truncate())
+                        .on_hover_text(&note.text);
+                });
+            }
+            if let Some((note_id, text)) = edit {
+                self.finish_canvas_text_edit();
+                self.footnote_edit = Some((self.session.document_generation, note_id, text));
+            }
+            if let Some(note_id) = delete {
+                self.finish_canvas_text_edit();
+                if let Err(error) = self.session.delete_footnote(&note_id) {
+                    self.session.status_message = error;
+                }
             }
             if ui
                 .add_enabled(!threaded, egui::Button::new("Append footnote…"))
@@ -3046,6 +3077,33 @@ impl StudioApp {
             let mut rule = settings
                 .and_then(|style| style.separator_rule_width_mm)
                 .unwrap_or(0.0);
+            let mut weight = settings
+                .and_then(|style| style.separator_rule_thickness_pt)
+                .unwrap_or(0.5);
+            // Without a font of their own, notes are set in the frame's typeface.
+            let mut note_family = settings
+                .and_then(|style| style.font_family.clone())
+                .or_else(|| match self.session.active_frame(id) {
+                    Some(CanvasElement::Text(frame)) => Some(frame.font_family.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let family_changed = Self::property_row(ui, "Note font", |ui, label| {
+                let width = ui.available_width().clamp(56.0, 170.0);
+                let (changed, response) = typeface_picker(
+                    ui,
+                    "footnote_typeface",
+                    width,
+                    &mut note_family,
+                    self.session
+                        .state
+                        .embedded_fonts
+                        .as_deref()
+                        .unwrap_or_default(),
+                );
+                response.labelled_by(label);
+                changed
+            });
             let size_changed = Self::property_row(ui, "Note size", |ui, label| {
                 ui.add(
                     egui::DragValue::new(&mut size)
@@ -3071,7 +3129,20 @@ impl StudioApp {
                 .on_hover_text("Set to zero to hide the separator.")
                 .changed()
             });
-            if size_changed || rule_changed {
+            let weight_changed = Self::property_row(ui, "Rule weight", |ui, label| {
+                ui.add(
+                    egui::DragValue::new(&mut weight)
+                        .range(0.0..=12.0)
+                        .suffix(" pt")
+                        .speed(0.05)
+                        .update_while_editing(false)
+                        .clamp_existing_to_range(false),
+                )
+                .labelled_by(label)
+                .on_hover_text("Set to zero to hide the separator.")
+                .changed()
+            });
+            if size_changed || rule_changed || weight_changed || family_changed {
                 let settings = self
                     .session
                     .state
@@ -3083,6 +3154,12 @@ impl StudioApp {
                 }
                 if rule_changed {
                     settings.separator_rule_width_mm = Some(rule);
+                }
+                if weight_changed {
+                    settings.separator_rule_thickness_pt = Some(weight);
+                }
+                if family_changed {
+                    settings.font_family = Some(note_family);
                 }
                 self.record_control_edit(ui, "Updated footnote style.");
             }
@@ -3128,6 +3205,51 @@ impl StudioApp {
                 }
             }
         });
+    }
+
+    fn render_footnote_edit_dialog(&mut self, ctx: &egui::Context) {
+        let Some((document, note_id, mut text)) = self.footnote_edit.take() else {
+            return;
+        };
+        if document != self.session.document_generation
+            || !self
+                .session
+                .state
+                .settings
+                .footnotes
+                .iter()
+                .any(|note| note.id == note_id)
+        {
+            return;
+        }
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new("Edit footnote")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .desired_width(340.0)
+                        .desired_rows(5),
+                );
+                ui.horizontal(|ui| {
+                    cancel = ui.button("Cancel").clicked();
+                    save = ui
+                        .add_enabled(!text.trim().is_empty(), egui::Button::new("Save"))
+                        .clicked();
+                });
+            });
+        if save {
+            if let Err(error) = self.session.set_footnote_text(&note_id, &text) {
+                self.session.status_message = error;
+                self.footnote_edit = Some((document, note_id, text));
+            }
+        } else if open && !cancel {
+            self.footnote_edit = Some((document, note_id, text));
+        }
     }
 
     fn render_footnote_dialog(&mut self, ctx: &egui::Context) {
@@ -6431,6 +6553,7 @@ impl StudioApp {
         self.render_center_canvas(&ctx, ui);
         self.render_modals(&ctx);
         self.render_footnote_dialog(&ctx);
+        self.render_footnote_edit_dialog(&ctx);
         log_section("canvas and dialogs");
         #[cfg(any(target_os = "windows", test))]
         if !timings.is_empty() {
@@ -6497,6 +6620,40 @@ mod tests {
             let projected = Vec2::from(session.pan_px) + document_offset * session.zoom;
             assert!((projected - anchor).length() < 0.01);
         }
+    }
+
+    #[test]
+    fn footnote_edit_dialog_shows_the_note_and_closes_when_it_is_deleted() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_headless();
+        let id = app
+            .session
+            .add_text_frame(20.0, 20.0, 100.0, 80.0, "A source")
+            .unwrap();
+        app.session
+            .append_footnote(&id, "The source details.")
+            .unwrap();
+        let note_id = app.session.state.settings.footnotes[0].id.clone();
+        app.footnote_edit = Some((
+            app.session.document_generation,
+            note_id.clone(),
+            "The source details.".into(),
+        ));
+        // A new window measures itself in its first frame and is drawn from the second.
+        let _ = render_test_frame(&ctx, &mut app);
+        let output = render_test_frame(&ctx, &mut app);
+        let shows = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Text(text) if text.galley.text() == label)
+            })
+        };
+        assert!(shows(&output, "Edit footnote"));
+        assert!(shows(&output, "Save"));
+        assert!(app.footnote_edit.is_some());
+
+        app.session.delete_footnote(&note_id).unwrap();
+        let _ = render_test_frame(&ctx, &mut app);
+        assert!(app.footnote_edit.is_none());
     }
 
     #[test]
