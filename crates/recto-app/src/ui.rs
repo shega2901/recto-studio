@@ -499,9 +499,15 @@ pub struct StudioApp {
     project_load: Option<ProjectLoad>,
     text_fit: Option<PendingTextFit>,
     font_import: Option<PendingFontImport>,
-    footnote_draft: Option<(u64, String, String)>,
+    /// A footnote being written: document generation, frame id, the text typed so far and the
+    /// story offset of the text cursor when the frame was being edited.
+    footnote_draft: Option<(u64, String, String, Option<usize>)>,
     /// A footnote being corrected: document generation, note id and the text typed so far.
     footnote_edit: Option<(u64, String, String)>,
+    /// Where the text cursor stood when a frame's canvas edit ended: frame id, story offset and
+    /// the canvas revision after the edit was applied. A click outside the frame ends the edit
+    /// before a button there reports its click, so the footnote button reads the cursor here.
+    last_text_cursor: Option<(String, usize, u64)>,
     linked_edit: Option<PendingLinkedEdit>,
     ui_context: Option<egui::Context>,
     project_save: Option<ProjectSave>,
@@ -573,6 +579,7 @@ impl StudioApp {
             font_import: None,
             footnote_draft: None,
             footnote_edit: None,
+            last_text_cursor: None,
             linked_edit: None,
             ui_context: None,
             project_save: None,
@@ -3061,14 +3068,20 @@ impl StudioApp {
                 }
             }
             if ui
-                .add_enabled(!threaded, egui::Button::new("Append footnote…"))
+                .add_enabled(!threaded, egui::Button::new("Insert footnote…"))
+                .on_hover_text(
+                    "Inserts the note number at the text cursor, or at the end of the frame \
+                     when you are not typing in it.",
+                )
                 .clicked()
             {
+                let at = self.canvas_text_cursor(ui.ctx(), id);
                 self.finish_canvas_text_edit();
                 self.footnote_draft = Some((
                     self.session.document_generation,
                     id.to_owned(),
                     String::new(),
+                    at,
                 ));
             }
             ui.weak("Document footnote style");
@@ -3253,7 +3266,7 @@ impl StudioApp {
     }
 
     fn render_footnote_dialog(&mut self, ctx: &egui::Context) {
-        let Some((document, id, mut text)) = self.footnote_draft.take() else {
+        let Some((document, id, mut text, at)) = self.footnote_draft.take() else {
             return;
         };
         if document != self.session.document_generation {
@@ -3262,12 +3275,16 @@ impl StudioApp {
         let mut open = true;
         let mut insert = false;
         let mut cancel = false;
-        egui::Window::new("Append footnote")
+        egui::Window::new("Insert footnote")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
-                ui.label("Add a note at the end of the text frame.");
+                ui.label(if at.is_some() {
+                    "The note number goes where the text cursor was."
+                } else {
+                    "The note number goes at the end of the text frame."
+                });
                 ui.add(
                     egui::TextEdit::multiline(&mut text)
                         .desired_width(340.0)
@@ -3281,12 +3298,12 @@ impl StudioApp {
                 });
             });
         if insert {
-            if let Err(error) = self.session.append_footnote(&id, &text) {
+            if let Err(error) = self.session.insert_footnote(&id, &text, at) {
                 self.session.status_message = error;
-                self.footnote_draft = Some((document, id, text));
+                self.footnote_draft = Some((document, id, text, at));
             }
         } else if open && !cancel {
-            self.footnote_draft = Some((document, id, text));
+            self.footnote_draft = Some((document, id, text, at));
         }
     }
 
@@ -4305,10 +4322,39 @@ impl StudioApp {
         }
     }
 
+    /// Where the text cursor stands in a frame being edited on the canvas, as a character
+    /// offset of its story text. With a selection, the end of it.
+    fn canvas_text_cursor(&self, ctx: &egui::Context, id: &str) -> Option<usize> {
+        if self
+            .canvas_text_edit
+            .as_ref()
+            .is_some_and(|edit| edit.id == id)
+        {
+            return Self::live_text_cursor(ctx, id);
+        }
+        // The edit has ended: its cursor holds while nothing in the document changed since.
+        self.last_text_cursor
+            .as_ref()
+            .filter(|(frame, _, revision)| frame == id && *revision == self.session.canvas_revision)
+            .map(|(_, at, _)| *at)
+    }
+
+    fn live_text_cursor(ctx: &egui::Context, id: &str) -> Option<usize> {
+        let state = egui::TextEdit::load_state(ctx, egui::Id::unique(("canvas_story_input", id)))?;
+        let range = state.cursor.char_range()?;
+        Some(range.primary.index.max(range.secondary.index).into())
+    }
+
     fn finish_canvas_text_edit(&mut self) {
         self.gpu_cache.clear_text_draft();
         if let Some(edit) = self.canvas_text_edit.take() {
+            let at = self
+                .ui_context
+                .as_ref()
+                .and_then(|ctx| Self::live_text_cursor(ctx, &edit.id));
             self.apply_text_edit(&edit.id, &edit.text);
+            self.last_text_cursor =
+                at.map(|at| (edit.id.clone(), at, self.session.canvas_revision));
         }
     }
 
@@ -8088,6 +8134,53 @@ mod tests {
                 .iter()
                 .any(|segment| segment.text.contains('X'))
         }));
+    }
+
+    #[test]
+    fn a_footnote_is_inserted_at_the_canvas_text_cursor() {
+        let mut app = StudioApp::new_headless();
+        let id = app
+            .session
+            .add_text_frame(23.0, 45.0, 110.0, 55.0, "Coffee is not coffee.")
+            .unwrap();
+        let ctx = egui::Context::default();
+        let _ = render_test_frame(&ctx, &mut app);
+        app.canvas_text_edit = Some(CanvasTextEdit {
+            id: id.clone(),
+            text: "Coffee is not coffee.".into(),
+            focus: true,
+            focus_click: None,
+            selection_anchor: None,
+        });
+        let _ = render_test_frame(&ctx, &mut app);
+        let input_id = egui::Id::unique(("canvas_story_input", &id));
+        let mut input = egui::TextEdit::load_state(&ctx, input_id).unwrap();
+        input
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(6),
+            )));
+        input.store(&ctx, input_id);
+        assert_eq!(app.canvas_text_cursor(&ctx, &id), Some(6));
+        assert_eq!(app.canvas_text_cursor(&ctx, "another-frame"), None);
+
+        // A click on the inspector ends the edit before the button reports it: the cursor
+        // is remembered until the document changes.
+        app.finish_canvas_text_edit();
+        let at = app.canvas_text_cursor(&ctx, &id);
+        assert_eq!(at, Some(6));
+        app.session.insert_footnote(&id, "A note.", at).unwrap();
+        assert_eq!(app.canvas_text_cursor(&ctx, &id), None);
+        assert!(app
+            .session
+            .active_spread()
+            .unwrap()
+            .elements
+            .iter()
+            .any(|element| {
+                matches!(element, CanvasElement::Text(frame)
+                if frame.id == id && frame.text == "Coffee1 is not coffee.")
+            }));
     }
 
     #[test]
