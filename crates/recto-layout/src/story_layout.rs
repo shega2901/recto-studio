@@ -44,6 +44,11 @@ pub struct StorySegment {
 /// InDesign calls this the minimum word spacing; 85 % is a common book setting.
 const JUSTIFY_MIN_WORD_SPACE: f64 = 0.85;
 
+/// How far a footnote reference is raised above the baseline, as a share of its own (already
+/// reduced) size. With the reference at 70 % this is about a third of the text size, which is
+/// where InDesign sets superscript by default.
+const NOTE_REFERENCE_RISE: f64 = 0.45;
+
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
@@ -66,7 +71,8 @@ impl StoryLine {
             + self
                 .segments
                 .first()
-                .map_or(0.0, |segment| segment.baseline_offset_mm)
+                // A drop cap hangs below the line; a raised note reference does not change it.
+                .map_or(0.0, |segment| segment.baseline_offset_mm.max(0.0))
     }
 }
 
@@ -622,7 +628,7 @@ fn compose_story_with_breaks(
                                     text: part.to_string(),
                                     width: w,
                                     style: seg.style.clone(),
-                                    baseline_offset_mm: 0.0,
+                                    baseline_offset_mm: seg.baseline_offset_mm.min(0.0),
                                     x: padding
                                         + (*column as f64) * (width + gutter)
                                         + *inset
@@ -1128,12 +1134,19 @@ fn compose_story_with_breaks(
                         };
                     }
                     if position_text {
+                        // A negative offset raises the segment; the renderers add it to the
+                        // baseline as they do for a drop cap.
+                        let baseline_offset_mm = if run.note_id.is_some() {
+                            -run_style.font_size_pt * PT_TO_MM * NOTE_REFERENCE_RISE
+                        } else {
+                            0.0
+                        };
                         segments.push(StorySegment {
                             text: part.to_owned(),
                             x: line_width,
                             width: w,
                             style: run_style.clone(),
-                            baseline_offset_mm: 0.0,
+                            baseline_offset_mm,
                         });
                     }
                     has_text = true;
@@ -2530,6 +2543,54 @@ mod tests {
             .iter()
             .flat_map(|line| &line.segments)
             .all(|segment| segment.baseline_offset_mm == 0.0));
+    }
+
+    #[test]
+    fn raises_a_footnote_reference_above_the_baseline() {
+        let mut story = recto_core::story::plain_story("", None);
+        story.paragraphs[0].runs = vec![
+            StoryRun {
+                text: "Coffee".into(),
+                ..Default::default()
+            },
+            StoryRun {
+                text: "1".into(),
+                note_id: Some("note-1".into()),
+                ..Default::default()
+            },
+            StoryRun {
+                text: " is not coffee yet.".into(),
+                ..Default::default()
+            },
+        ];
+        let frame = TextElement {
+            width: 120.0,
+            height: 40.0,
+            font_size_pt: 12.0,
+            ..Default::default()
+        };
+        let layout = layout_story_paragraphs(
+            &story.paragraphs,
+            &frame,
+            &[],
+            &[],
+            &FontManager::new(),
+            0.0,
+            &StoryLayoutOptions::default(),
+        );
+        let segments = &layout.lines[0].segments;
+        let note = segments.iter().find(|s| s.text == "1").unwrap();
+        // 70 % of 12 pt, raised by 45 % of that: 3.78 pt, about a third of the text size.
+        assert!((note.baseline_offset_mm + 8.4 * 0.45 * PT_TO_MM).abs() < 1e-6);
+        assert!(segments
+            .iter()
+            .filter(|s| s.text != "1")
+            .all(|s| s.baseline_offset_mm == 0.0));
+        // The raised reference does not move the bottom of its line.
+        assert_eq!(
+            layout.lines[0].bottom(),
+            layout.lines[0].y + layout.lines[0].height
+        );
     }
 
     #[test]
