@@ -8,9 +8,9 @@ use recto_core::model::defaults::{
     default_master_spreads, default_paragraph_styles, initial_editorial_state,
 };
 use recto_core::model::types::{
-    default_layers, BezierNode, CanvasElement, GradientStop, GrepStyleRule, ImageElement, Layer,
-    MasterSpread, Page, ParagraphStyle, Point, ProjectState, ShapeElement, Spread, StoryContent,
-    StoryParagraph, StoryRun, TextElement, VectorPathElement,
+    default_layers, BezierNode, CanvasElement, Footnote, GradientStop, GrepStyleRule, ImageElement,
+    Layer, MasterSpread, Page, ParagraphStyle, Point, ProjectState, ShapeElement, Spread,
+    StoryContent, StoryParagraph, StoryRun, TextElement, VectorPathElement,
 };
 use recto_core::story::story_text;
 
@@ -479,6 +479,105 @@ fn indesign_alignment(value: &str) -> Option<&'static str> {
     }
 }
 
+/// Stands in a story's text for a footnote reference until its run is written.
+const NOTE_MARK: char = '\u{E000}';
+
+/// Whether a story node belongs to a footnote or an editorial note rather than to the story.
+fn in_note(node: Node) -> bool {
+    node.ancestors()
+        .skip(1)
+        .any(|a| a.is_element() && matches!(a.tag_name().name(), "Footnote" | "Note"))
+}
+
+/// The text of a footnote: its paragraphs, without the reference number InDesign writes as a
+/// marker at its start.
+fn note_text(footnote: Node) -> String {
+    let mut text = String::new();
+    for node in footnote.descendants().filter(|n| n.is_element()) {
+        match node.tag_name().name() {
+            "Content" => {
+                for ch in node.children().filter(|c| c.is_text()) {
+                    text.push_str(ch.text().unwrap_or(""));
+                }
+            }
+            "Br" => text.push('\n'),
+            _ => {}
+        }
+    }
+    text.trim().to_string()
+}
+
+/// Numbers the imported footnotes in the order their references appear on the pages, writes
+/// the numbers into the stories and returns the notes that a placed frame refers to.
+fn number_notes(spreads: &mut [Spread], notes: Vec<Footnote>) -> Vec<Footnote> {
+    if notes.is_empty() {
+        return notes;
+    }
+    let mut placed: HashMap<String, (u32, String, String)> = HashMap::new();
+    for spread in spreads.iter() {
+        let page_index = |page_id: &str| spread.pages.iter().position(|p| p.id == page_id);
+        let mut frames: Vec<&TextElement> = spread
+            .elements
+            .iter()
+            .filter_map(|el| match el {
+                CanvasElement::Text(t) => Some(&**t),
+                _ => None,
+            })
+            .collect();
+        frames.sort_by(|a, b| {
+            (page_index(&a.page_id), a.y, a.x)
+                .partial_cmp(&(page_index(&b.page_id), b.y, b.x))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for frame in frames {
+            let Some(content) = &frame.story_content else {
+                continue;
+            };
+            for run in content.paragraphs.iter().flat_map(|p| &p.runs) {
+                if let Some(id) = &run.note_id {
+                    let number = placed.len() as u32 + 1;
+                    placed
+                        .entry(id.clone())
+                        .or_insert_with(|| (number, frame.id.clone(), frame.page_id.clone()));
+                }
+            }
+        }
+    }
+    for spread in spreads.iter_mut() {
+        for el in &mut spread.elements {
+            let CanvasElement::Text(frame) = el else {
+                continue;
+            };
+            let Some(content) = &mut frame.story_content else {
+                continue;
+            };
+            let mut changed = false;
+            for run in content.paragraphs.iter_mut().flat_map(|p| &mut p.runs) {
+                if let Some((number, _, _)) = run.note_id.as_ref().and_then(|id| placed.get(id)) {
+                    run.text = number.to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                frame.text = story_text(content);
+                frame.raw_story_text = Some(frame.text.clone());
+            }
+        }
+    }
+    let mut out: Vec<Footnote> = notes
+        .into_iter()
+        .filter_map(|mut note| {
+            let (number, element_id, page_id) = placed.get(&note.id)?.clone();
+            note.number = number;
+            note.element_id = Some(element_id);
+            note.page_id = Some(page_id);
+            Some(note)
+        })
+        .collect();
+    out.sort_by_key(|note| note.number);
+    out
+}
+
 pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     if is_indd_buffer(bytes) {
         return Err(
@@ -865,6 +964,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
         grep_styles: Vec<GrepStyleRule>,
     }
     let mut stories_map: HashMap<String, StoryInfo> = HashMap::new();
+    let mut notes: Vec<Footnote> = Vec::new();
     for (fname, data) in &files {
         if !(fname.starts_with("Stories/Story_") && fname.ends_with(".xml")) {
             continue;
@@ -899,7 +999,9 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
 
         let paragraph_ranges: Vec<Node> = doc
             .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "ParagraphStyleRange")
+            .filter(|n| {
+                n.is_element() && n.tag_name().name() == "ParagraphStyleRange" && !in_note(*n)
+            })
             .collect();
         for (range_index, pr) in paragraph_ranges.iter().copied().enumerate() {
             // Style names may end in a space. Styles are keyed by their trimmed Self, so the
@@ -923,7 +1025,9 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             let mut runs: Vec<StoryRun> = Vec::new();
             let character_ranges: Vec<Node> = pr
                 .descendants()
-                .filter(|n| n.is_element() && n.tag_name().name() == "CharacterStyleRange")
+                .filter(|n| {
+                    n.is_element() && n.tag_name().name() == "CharacterStyleRange" && !in_note(*n)
+                })
                 .collect();
             for (character_index, cr) in character_ranges.iter().copied().enumerate() {
                 let cr_pt = cr
@@ -958,8 +1062,26 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 }
 
                 let mut range_text = String::new();
+                let mut range_notes: Vec<String> = Vec::new();
                 for node in cr.descendants().filter(|n| n.is_element()) {
+                    if in_note(node) {
+                        continue;
+                    }
                     match node.tag_name().name() {
+                        "Footnote" => {
+                            let id = format!("idml-note-{story_id}-{}", notes.len() + 1);
+                            notes.push(Footnote {
+                                kind: Some("footnote".into()),
+                                anchor_version: Some(1),
+                                id: id.clone(),
+                                number: 0,
+                                text: note_text(node),
+                                element_id: None,
+                                page_id: None,
+                            });
+                            range_notes.push(id);
+                            range_text.push(NOTE_MARK);
+                        }
                         "Content" => {
                             for ch in node.children() {
                                 if ch.is_text() {
@@ -998,6 +1120,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 if let Some(ref c) = cr_color {
                     if c != "transparent"
                         && !trimmed.is_empty()
+                        && !trimmed.contains(NOTE_MARK)
                         && trimmed.len() <= 80
                         && !trimmed.contains('\n')
                     {
@@ -1019,6 +1142,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     && character_index + 1 == character_ranges.len()
                     && range_index + 1 < paragraph_ranges.len();
                 let segments: Vec<&str> = range_text.split('\n').collect();
+                let mut range_notes = range_notes.into_iter();
                 for (seg_idx, seg) in segments.iter().copied().enumerate() {
                     if ends_paragraph && seg_idx + 1 == segments.len() {
                         continue;
@@ -1035,9 +1159,8 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                             ..Default::default()
                         });
                     }
-                    if !seg.is_empty() {
-                        runs.push(StoryRun {
-                            text: seg.to_string(),
+                    for (piece_idx, piece) in seg.split(NOTE_MARK).enumerate() {
+                        let run = StoryRun {
                             bold,
                             italic,
                             underline,
@@ -1045,7 +1168,20 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                             font_size_pt: cr_pt,
                             color: cr_color.clone().filter(|c| c != "transparent"),
                             ..Default::default()
-                        });
+                        };
+                        if piece_idx > 0 {
+                            // The number is written once the notes are numbered in page order.
+                            runs.push(StoryRun {
+                                note_id: range_notes.next(),
+                                ..run.clone()
+                            });
+                        }
+                        if !piece.is_empty() {
+                            runs.push(StoryRun {
+                                text: piece.to_string(),
+                                ..run
+                            });
+                        }
                     }
                 }
             }
@@ -1665,6 +1801,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     project.active_spread_index = 0;
     project.selected_element_id = None;
     project.selected_element_ids.clear();
+    project.settings.footnotes = number_notes(&mut project.spreads, notes);
 
     Ok(project)
 }
