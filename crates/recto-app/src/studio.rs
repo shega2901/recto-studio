@@ -19,8 +19,8 @@ use recto_core::model::defaults::initial_editorial_state;
 use recto_core::model::history::StateHistory;
 use recto_core::model::types::{
     BezierNode, CanvasElement, DocumentSettings, EquationSource, FontAsset, ImageElement, Page,
-    PagePreset, PreflightIssue, ProjectState, ShapeElement, Spread, TableCell, TableElement,
-    TextElement, VectorPathElement,
+    PagePreset, PreflightIssue, ProjectState, ShapeElement, Spread, StoryRun, TableCell,
+    TableElement, TextElement, VectorPathElement,
 };
 use recto_core::model::validation::{parse_project, validate_project_value};
 use recto_core::persistence::{
@@ -3339,7 +3339,20 @@ impl StudioSession {
         self.edit_text_content(element_id, new_text).map(|_| ())
     }
 
+    #[cfg(test)]
     pub(crate) fn append_footnote(&mut self, frame_id: &str, text: &str) -> Result<(), String> {
+        self.insert_footnote(frame_id, text, None)
+    }
+
+    /// Inserts a footnote reference at a character offset of the frame's story text (its
+    /// paragraphs joined by line breaks), or at the end without one, and numbers the notes again
+    /// in reading order.
+    pub(crate) fn insert_footnote(
+        &mut self,
+        frame_id: &str,
+        text: &str,
+        at: Option<usize>,
+    ) -> Result<(), String> {
         use recto_core::model::types::{Footnote, StoryParagraph};
         if text.trim().is_empty() {
             return Err("Enter the footnote text.".into());
@@ -3385,17 +3398,21 @@ impl StudioSession {
         if content.paragraphs.is_empty() {
             content.paragraphs.push(StoryParagraph::default());
         }
-        let mut run = content
-            .paragraphs
-            .last()
-            .and_then(|paragraph| paragraph.runs.last())
-            .cloned()
-            .unwrap_or_default();
-        run.text = note_number.to_string();
-        run.note_id = Some(note_id.clone());
-        run.index_id = None;
-        run.reference = None;
-        content.paragraphs.last_mut().unwrap().runs.push(run);
+        let reference = |style: &StoryRun| StoryRun {
+            text: note_number.to_string(),
+            note_id: Some(note_id.clone()),
+            index_id: None,
+            reference: None,
+            ..style.clone()
+        };
+        match at {
+            Some(at) => insert_run_at(&mut content, at, reference),
+            None => {
+                let paragraph = content.paragraphs.last_mut().unwrap();
+                let run = reference(&paragraph.runs.last().cloned().unwrap_or_default());
+                paragraph.runs.push(run);
+            }
+        }
         frame.text = recto_core::story::story_text(&content);
         frame.raw_story_text = frame.raw_story_text.as_ref().map(|_| frame.text.clone());
         frame.text_content = Some(content.clone());
@@ -3410,6 +3427,7 @@ impl StudioSession {
             element_id: Some(frame_id.into()),
             page_id: Some(page_id),
         });
+        self.renumber_footnotes();
         self.commit_active_spread("Inserted footnote.");
         Ok(())
     }
@@ -3449,15 +3467,6 @@ impl StudioSession {
             }
         }
         self.state.settings.footnotes.remove(index);
-        let mut order: Vec<usize> = (0..self.state.settings.footnotes.len()).collect();
-        order.sort_by_key(|&i| self.state.settings.footnotes[i].number);
-        let mut renumbered: HashMap<String, (u32, u32)> = HashMap::new();
-        for (position, i) in order.into_iter().enumerate() {
-            let note = &mut self.state.settings.footnotes[i];
-            let number = position as u32 + 1;
-            renumbered.insert(note.id.clone(), (note.number, number));
-            note.number = number;
-        }
         for spread in &mut self.state.spreads {
             for element in &mut spread.elements {
                 let CanvasElement::Text(frame) = element else {
@@ -3474,30 +3483,97 @@ impl StudioSession {
                             .runs
                             .retain(|run| run.note_id.as_deref() != Some(note_id));
                         changed |= paragraph.runs.len() != before;
-                        for run in &mut paragraph.runs {
-                            let Some((old, new)) =
-                                run.note_id.as_ref().and_then(|id| renumbered.get(id))
-                            else {
-                                continue;
-                            };
-                            // Only a reference that shows its number follows the new one.
-                            if old != new && run.text == old.to_string() {
-                                run.text = new.to_string();
-                                changed = true;
-                            }
+                    }
+                }
+                if changed {
+                    refresh_frame_text(frame);
+                }
+            }
+        }
+        self.renumber_footnotes();
+        self.commit_mutation("Deleted footnote.");
+        Ok(())
+    }
+
+    /// Numbers the notes from 1 in the order their references are read: spread by spread, and
+    /// on a spread by page, then from the top. A reference that shows its number follows it.
+    fn renumber_footnotes(&mut self) {
+        let mut order: Vec<String> = Vec::new();
+        for spread in &self.state.spreads {
+            let page = |id: &str| spread.pages.iter().position(|p| p.id == id);
+            let mut frames: Vec<&TextElement> = spread
+                .elements
+                .iter()
+                .filter_map(|element| match element {
+                    CanvasElement::Text(frame) => Some(frame.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            frames.sort_by(|a, b| {
+                (page(&a.page_id), a.y, a.x)
+                    .partial_cmp(&(page(&b.page_id), b.y, b.x))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for frame in frames {
+                let content = recto_core::references::content_of(frame);
+                for run in content.paragraphs.iter().flat_map(|p| &p.runs) {
+                    if let Some(id) = &run.note_id {
+                        if !order.contains(id) {
+                            order.push(id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let notes = &mut self.state.settings.footnotes;
+        // Notes without a reference on a page keep their place after the others.
+        let mut unplaced: Vec<&mut recto_core::model::types::Footnote> = Vec::new();
+        let mut renumbered: HashMap<String, (u32, u32)> = HashMap::new();
+        for note in notes.iter_mut() {
+            match order.iter().position(|id| *id == note.id) {
+                Some(position) => {
+                    let number = position as u32 + 1;
+                    renumbered.insert(note.id.clone(), (note.number, number));
+                    note.number = number;
+                }
+                None => unplaced.push(note),
+            }
+        }
+        unplaced.sort_by_key(|note| note.number);
+        for (offset, note) in unplaced.into_iter().enumerate() {
+            note.number = (renumbered.len() + offset) as u32 + 1;
+        }
+        notes.sort_by_key(|note| note.number);
+        if renumbered.values().all(|(old, new)| old == new) {
+            return;
+        }
+        for spread in &mut self.state.spreads {
+            for element in &mut spread.elements {
+                let CanvasElement::Text(frame) = element else {
+                    continue;
+                };
+                let mut changed = false;
+                for content in [&mut frame.story_content, &mut frame.text_content]
+                    .into_iter()
+                    .flatten()
+                {
+                    for run in content.paragraphs.iter_mut().flat_map(|p| &mut p.runs) {
+                        let Some((old, new)) =
+                            run.note_id.as_ref().and_then(|id| renumbered.get(id))
+                        else {
+                            continue;
+                        };
+                        if old != new && run.text == old.to_string() {
+                            run.text = new.to_string();
+                            changed = true;
                         }
                     }
                 }
                 if changed {
-                    let content = recto_core::references::content_of(frame);
-                    frame.text = recto_core::story::story_text(&content);
-                    frame.raw_story_text =
-                        frame.raw_story_text.as_ref().map(|_| frame.text.clone());
+                    refresh_frame_text(frame);
                 }
             }
         }
-        self.commit_mutation("Deleted footnote.");
-        Ok(())
     }
 
     fn footnote_index(&self, note_id: &str) -> Result<usize, String> {
@@ -4384,6 +4460,62 @@ fn encode_b64_bytes(input: &[u8]) -> String {
     out
 }
 
+/// Writes a frame's plain text again from its story.
+fn refresh_frame_text(frame: &mut TextElement) {
+    let content = recto_core::references::content_of(frame);
+    frame.text = recto_core::story::story_text(&content);
+    frame.raw_story_text = frame.raw_story_text.as_ref().map(|_| frame.text.clone());
+}
+
+/// Inserts a run made from the style of its neighbour at a character offset of the story text
+/// (paragraphs joined by one line break). An offset inside a footnote number moves after it;
+/// one past the end goes to the end.
+fn insert_run_at(
+    content: &mut recto_core::model::types::StoryContent,
+    at: usize,
+    make: impl Fn(&StoryRun) -> StoryRun,
+) {
+    let mut start = 0usize;
+    let count = content.paragraphs.len();
+    for (index, paragraph) in content.paragraphs.iter_mut().enumerate() {
+        let length: usize = paragraph.runs.iter().map(|r| r.text.chars().count()).sum();
+        if at > start + length && index + 1 < count {
+            start += length + 1;
+            continue;
+        }
+        let local = at.saturating_sub(start).min(length);
+        let mut run_start = 0usize;
+        for i in 0..paragraph.runs.len() {
+            let run_length = paragraph.runs[i].text.chars().count();
+            let run_end = run_start + run_length;
+            if local == run_start && run_start == 0 {
+                let run = make(&paragraph.runs[i]);
+                paragraph.runs.insert(i, run);
+                return;
+            }
+            if local <= run_end {
+                if paragraph.runs[i].note_id.is_none() && local < run_end {
+                    let split = paragraph.runs[i]
+                        .text
+                        .char_indices()
+                        .nth(local - run_start)
+                        .map_or(paragraph.runs[i].text.len(), |(byte, _)| byte);
+                    let tail = paragraph.runs[i].text.split_off(split);
+                    let right = paragraph.runs[i].with_text(tail);
+                    paragraph.runs.insert(i + 1, right);
+                }
+                let run = make(&paragraph.runs[i]);
+                paragraph.runs.insert(i + 1, run);
+                return;
+            }
+            run_start = run_end;
+        }
+        let run = make(&paragraph.runs.last().cloned().unwrap_or_default());
+        paragraph.runs.push(run);
+        return;
+    }
+}
+
 #[cfg(test)]
 mod history_tests {
     use super::*;
@@ -4654,6 +4786,56 @@ mod history_tests {
             CanvasElement::Text(frame) => frame.text.clone(),
             _ => panic!("expected text frame"),
         }
+    }
+
+    #[test]
+    fn a_footnote_goes_where_the_text_cursor_is() {
+        let mut studio = StudioSession::default();
+        let id = studio
+            .add_text_frame(20.0, 20.0, 100.0, 80.0, "Coffee is not coffee.\nWait.")
+            .unwrap();
+        // After "Coffee", in the first paragraph.
+        studio.insert_footnote(&id, "A note.", Some(6)).unwrap();
+        assert_eq!(text_of(&studio, &id), "Coffee1 is not coffee.\nWait.");
+        // At the start of the second paragraph: 6 + "1" + 15 characters and the break.
+        studio.insert_footnote(&id, "Another.", Some(23)).unwrap();
+        assert_eq!(text_of(&studio, &id), "Coffee1 is not coffee.\n2Wait.");
+        assert!(studio.undo());
+        assert_eq!(text_of(&studio, &id), "Coffee1 is not coffee.\nWait.");
+    }
+
+    #[test]
+    fn a_footnote_inserted_before_another_takes_its_number() {
+        let mut studio = StudioSession::default();
+        let id = studio
+            .add_text_frame(20.0, 20.0, 100.0, 80.0, "First second")
+            .unwrap();
+        studio.append_footnote(&id, "On second.").unwrap();
+        studio.insert_footnote(&id, "On first.", Some(5)).unwrap();
+        assert_eq!(text_of(&studio, &id), "First1 second2");
+        let notes: Vec<(u32, &str)> = studio
+            .state
+            .settings
+            .footnotes
+            .iter()
+            .map(|note| (note.number, note.text.as_str()))
+            .collect();
+        assert_eq!(notes, [(1, "On first."), (2, "On second.")]);
+    }
+
+    #[test]
+    fn a_cursor_inside_a_note_number_puts_the_new_one_after_it() {
+        let mut studio = StudioSession::default();
+        let id = studio
+            .add_text_frame(20.0, 20.0, 100.0, 80.0, "Text")
+            .unwrap();
+        for _ in 0..10 {
+            studio.append_footnote(&id, "Note.").unwrap();
+        }
+        // "Text12345678910": offset 14 is between the "1" and "0" of note 10.
+        assert_eq!(text_of(&studio, &id), "Text12345678910");
+        studio.insert_footnote(&id, "Last.", Some(14)).unwrap();
+        assert_eq!(text_of(&studio, &id), "Text1234567891011");
     }
 
     #[test]
