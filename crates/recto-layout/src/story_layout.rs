@@ -467,6 +467,10 @@ impl std::ops::Index<usize> for ParagraphSource<'_> {
     }
 }
 
+/// Where the renderers put a line's baseline, as a share of its height (and, for the first line
+/// of a short frame, of the type size).
+const BASELINE: f64 = 0.72;
+
 fn compose_story_with_breaks(
     paragraphs: ParagraphSource<'_>,
     frame: &TextElement,
@@ -562,6 +566,17 @@ fn compose_story_with_breaks(
             if has_text {
                 return true;
             }
+            // As in InDesign, the first line of a column only needs room down to its baseline,
+            // not for its whole leading: running heads and folios sit in very short frames.
+            let first_line = line_h.min(max_pt * PT_TO_MM * BASELINE);
+            let too_low = |y: f64| {
+                let needed = if y <= padding + 1e-9 {
+                    first_line
+                } else {
+                    line_h
+                };
+                y + needed > bottom + 1e-4
+            };
             if breaks.contains(&line_start) && !applied.contains(&line_start) {
                 applied.insert(line_start);
                 *column += 1;
@@ -572,11 +587,11 @@ fn compose_story_with_breaks(
                     let steps = ((frame.y + *y - grid_start) / pitch - 1e-5).ceil().max(0.0);
                     *y = grid_start - frame.y + steps * pitch;
                 }
-                if *y + line_h > bottom + 1e-4 {
+                if too_low(*y) {
                     *column += 1;
                     *y = padding;
                 }
-                if *column >= cols || *y + line_h > bottom + 1e-4 {
+                if *column >= cols || too_low(*y) {
                     return false;
                 }
                 let left = pstyle.left_indent_mm
@@ -761,10 +776,17 @@ fn compose_story_with_breaks(
                     }
                 }
             }
+            // A first line taller than its frame is fitted into it, so that its baseline stays
+            // inside.
+            let height = if *y <= padding + 1e-9 {
+                line_h.min(bottom - *y)
+            } else {
+                *line_h
+            };
             lines_out.push(StoryLine {
                 segments: positioned,
                 y: *y,
-                height: *line_h,
+                height,
                 start: *line_start,
                 end: offset_now,
                 column: *column,
@@ -2987,6 +3009,42 @@ mod tests {
             .iter()
             .flat_map(|line| &line.segments)
             .all(|segment| segment.baseline_offset_mm == 0.0));
+    }
+
+    #[test]
+    fn a_frame_shorter_than_the_leading_still_shows_its_first_line() {
+        // A folio frame as InDesign makes it: 9 pt type, 2.73 mm high, 4.13 mm leading.
+        let lay_out = |height: f64, text: &str| {
+            let story = recto_core::story::plain_story(text, None);
+            let frame = TextElement {
+                width: 26.0,
+                height,
+                font_size_pt: 9.0,
+                line_height: 1.3,
+                ..Default::default()
+            };
+            layout_story_paragraphs(
+                &story.paragraphs,
+                &frame,
+                &[],
+                &[],
+                &FontManager::new(),
+                0.0,
+                &StoryLayoutOptions::default(),
+            )
+        };
+        let short = lay_out(2.73, "Head");
+        assert!(!short.overset);
+        assert_eq!(short.lines.len(), 1);
+        assert!(short.lines[0].bottom() <= 2.73 + 1e-9);
+        // Only the first line is excused; the next one is overset.
+        let two = lay_out(2.73, "Head\nSecond");
+        assert!(two.overset);
+        assert_eq!(two.lines.len(), 1);
+        // Too low even for the baseline.
+        let flat = lay_out(1.5, "Head");
+        assert!(flat.overset);
+        assert!(flat.lines.is_empty());
     }
 
     #[test]
