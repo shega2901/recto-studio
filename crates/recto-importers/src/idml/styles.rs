@@ -43,6 +43,27 @@ pub(super) fn face(value: &str) -> (bool, bool) {
     )
 }
 
+/// The language tag for an InDesign language name (`$ID/Russian`, `$ID/English: UK`,
+/// `[No Language]`). Any other language becomes "und": it has no hyphenation patterns here,
+/// and leaving it unset would hyphenate it as English.
+fn language(value: &str) -> &'static str {
+    let name = value.trim().trim_start_matches("$ID/");
+    let (family, variant) = name
+        .split_once(':')
+        .map_or((name, ""), |(f, v)| (f, v.trim()));
+    match family.trim() {
+        "[No Language]" => "zxx",
+        "Russian" => "ru",
+        "Ukrainian" => "uk",
+        "Hebrew" => "he",
+        "German" => "de",
+        "French" => "fr",
+        "English" if variant.eq_ignore_ascii_case("UK") => "en-GB",
+        "English" => "en-US",
+        _ => "und",
+    }
+}
+
 // Keep the source units until the child point size is known. A fixed 18 pt
 // leading and a 150% auto leading coincide at 12 pt but diverge at 20 pt.
 #[derive(Clone, Default)]
@@ -104,6 +125,12 @@ impl Cascade {
         }
         if let Some(value) = child_prop(node, "DropCapLines").and_then(|v| v.parse().ok()) {
             s.drop_cap_lines = Some(value);
+        }
+        if let Some(value) = child_prop(node, "Hyphenation") {
+            s.hyphenate = Some(value == "true");
+        }
+        if let Some(value) = child_prop(node, "AppliedLanguage") {
+            s.language = Some(language(&value).into());
         }
         if let Some(value) = child_prop(node, "FillColor") {
             self.fill = Some(value);

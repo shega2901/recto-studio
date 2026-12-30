@@ -1013,6 +1013,9 @@ pub fn parse_idml_package_with_fonts(
             if let Some(just) = child_prop(pr, "Justification") {
                 formatting.insert("alignment".into(), styles::alignment(&just).into());
             }
+            if let Some(hyphenation) = child_prop(pr, "Hyphenation") {
+                formatting.insert("hyphenate".into(), (hyphenation == "true").into());
+            }
             if let Some(grid) = child_prop(pr, "GridAlignment") {
                 inline_grid |= styles::snaps(&grid);
                 formatting.insert("snapToBaseline".into(), styles::snaps(&grid).into());
