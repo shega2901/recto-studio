@@ -783,9 +783,10 @@ fn compose_story_with_breaks(
                 }
             }
             // A first line taller than its frame is fitted into it, so that its baseline stays
-            // inside.
+            // inside. It keeps at least the type size, or the tops of the letters would rise
+            // above the frame and be clipped.
             let height = if *y <= padding + 1e-9 {
-                line_h.min(bottom - *y)
+                line_h.min((bottom - *y).max(max_pt * PT_TO_MM))
             } else {
                 *line_h
             };
@@ -1611,7 +1612,8 @@ fn align_frame_text(
         return;
     };
     let padding = frame.padding_mm.max(0.0);
-    let mut shift = (frame.height - padding - reserve_bottom - text_bottom) * factor;
+    // A first line fitted into a very short frame may end below it: never move it upwards.
+    let mut shift = (frame.height - padding - reserve_bottom - text_bottom).max(0.0) * factor;
     if let Some(grid) = options
         .baseline_grid
         .filter(|grid| grid.enabled && grid.increment_pt > 0.0)
@@ -3124,13 +3126,14 @@ mod tests {
     #[test]
     fn a_frame_shorter_than_the_leading_still_shows_its_first_line() {
         // A folio frame as InDesign makes it: 9 pt type, 2.73 mm high, 4.13 mm leading.
-        let lay_out = |height: f64, text: &str| {
+        let lay_out = |height: f64, text: &str, align: Option<&str>| {
             let story = recto_core::story::plain_story(text, None);
             let frame = TextElement {
                 width: 26.0,
                 height,
                 font_size_pt: 9.0,
                 line_height: 1.3,
+                vertical_align: align.map(str::to_owned),
                 ..Default::default()
             };
             layout_story_paragraphs(
@@ -3143,16 +3146,21 @@ mod tests {
                 &StoryLayoutOptions::default(),
             )
         };
-        let short = lay_out(2.73, "Head");
+        let short = lay_out(2.73, "Head", None);
         assert!(!short.overset);
         assert_eq!(short.lines.len(), 1);
-        assert!(short.lines[0].bottom() <= 2.73 + 1e-9);
+        // The baseline is inside the frame, and there is room for the letters above it.
+        let line = &short.lines[0];
+        assert!(line.y + line.height * BASELINE <= 2.73);
+        assert!(line.height >= 9.0 * PT_TO_MM - 1e-9);
+        // Centring must not push such a line up out of the frame.
+        assert_eq!(lay_out(2.73, "Head", Some("center")).lines[0].y, 0.0);
         // Only the first line is excused; the next one is overset.
-        let two = lay_out(2.73, "Head\nSecond");
+        let two = lay_out(2.73, "Head\nSecond", None);
         assert!(two.overset);
         assert_eq!(two.lines.len(), 1);
         // Too low even for the baseline.
-        let flat = lay_out(1.5, "Head");
+        let flat = lay_out(1.5, "Head", None);
         assert!(flat.overset);
         assert!(flat.lines.is_empty());
     }
