@@ -181,6 +181,12 @@ pub fn idml_style_review(state: &ProjectState) -> Vec<String> {
 
 pub fn idml_review(state: &ProjectState) -> Vec<String> {
     let mut warnings = idml_style_review(state);
+    if !state.settings.footnotes.is_empty() {
+        warnings.push(format!(
+            "{} footnote(s) not written to IDML · only the reference numbers remain",
+            state.settings.footnotes.len()
+        ));
+    }
     for el in state
         .spreads
         .iter()

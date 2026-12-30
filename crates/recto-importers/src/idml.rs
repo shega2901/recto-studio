@@ -8,9 +8,10 @@ use zip::ZipArchive;
 
 use recto_core::model::defaults::{default_paragraph_styles, initial_editorial_state};
 use recto_core::model::types::{
-    default_layers, page_preset_dimension, BezierNode, CanvasElement, GradientStop, ImageElement,
-    Layer, MasterSpread, Page, PagePreset, Point, ProjectState, ShapeElement, Spread, StoryContent,
-    StoryParagraph, StoryRun, TextElement, VectorPathElement,
+    default_layers, page_preset_dimension, BezierNode, CanvasElement, Footnote, FootnoteSettings,
+    GradientStop, ImageElement, Layer, MasterSpread, Page, PagePreset, ParagraphStyle, Point,
+    ProjectState, ShapeElement, Spread, StoryContent, StoryParagraph, StoryRun, TextElement,
+    VectorPathElement,
 };
 use recto_core::story::story_text;
 use recto_layout::fonts::FontManager;
@@ -389,6 +390,186 @@ fn is_dark_color(hex: &str) -> bool {
     (r * 0.299 + g * 0.587 + b * 0.114) < 135.0
 }
 
+/// Stands in a story's text for a footnote reference until its run is written.
+const NOTE_MARK: char = '\u{E000}';
+
+/// Whether a story node belongs to a footnote or an editorial note rather than to the story.
+fn in_note(node: Node) -> bool {
+    node.ancestors()
+        .skip(1)
+        .any(|a| a.is_element() && matches!(a.tag_name().name(), "Footnote" | "Note"))
+}
+
+/// The text of a footnote: its paragraphs, without the reference number InDesign writes as a
+/// marker at its start.
+fn note_text(footnote: Node) -> String {
+    let mut text = String::new();
+    for node in footnote.descendants().filter(|n| n.is_element()) {
+        match node.tag_name().name() {
+            "Content" => {
+                for ch in node.children().filter(|c| c.is_text()) {
+                    text.push_str(ch.text().unwrap_or(""));
+                }
+            }
+            "Br" => text.push('\n'),
+            _ => {}
+        }
+    }
+    text.trim().to_string()
+}
+
+/// The content a frame shows: its own slice of a linked story, or else the whole story.
+fn shown_content(frame: &TextElement) -> Option<&StoryContent> {
+    frame.text_content.as_ref().or(frame.story_content.as_ref())
+}
+
+/// Numbers the imported footnotes in the order their references appear on the pages, writes the
+/// numbers into the stories and returns the notes that a frame refers to. Notes referred to
+/// from parent pages only are numbered after the others.
+fn number_notes(project: &mut ProjectState, notes: Vec<Footnote>) {
+    if notes.is_empty() {
+        return;
+    }
+    let mut placed: HashMap<String, (u32, Option<(String, String)>)> = HashMap::new();
+    for spread in &project.spreads {
+        let page_index = |page_id: &str| spread.pages.iter().position(|p| p.id == page_id);
+        let mut frames: Vec<&TextElement> = spread
+            .elements
+            .iter()
+            .filter_map(|el| match el {
+                CanvasElement::Text(t) => Some(&**t),
+                _ => None,
+            })
+            .collect();
+        frames.sort_by(|a, b| {
+            (page_index(&a.page_id), a.y, a.x)
+                .partial_cmp(&(page_index(&b.page_id), b.y, b.x))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for frame in frames {
+            let Some(content) = shown_content(frame) else {
+                continue;
+            };
+            for id in content
+                .paragraphs
+                .iter()
+                .flat_map(|p| &p.runs)
+                .filter_map(|run| run.note_id.as_ref())
+            {
+                let number = placed.len() as u32 + 1;
+                placed
+                    .entry(id.clone())
+                    .or_insert_with(|| (number, Some((frame.id.clone(), frame.page_id.clone()))));
+            }
+        }
+    }
+    for element in project.master_spreads.iter().flat_map(|m| &m.elements) {
+        let CanvasElement::Text(frame) = element else {
+            continue;
+        };
+        for id in frame
+            .story_content
+            .iter()
+            .flat_map(|c| &c.paragraphs)
+            .flat_map(|p| &p.runs)
+            .filter_map(|run| run.note_id.as_ref())
+        {
+            let number = placed.len() as u32 + 1;
+            placed.entry(id.clone()).or_insert((number, None));
+        }
+    }
+    let elements = project
+        .spreads
+        .iter_mut()
+        .flat_map(|s| &mut s.elements)
+        .chain(
+            project
+                .master_spreads
+                .iter_mut()
+                .flat_map(|m| &mut m.elements),
+        );
+    for element in elements {
+        let CanvasElement::Text(frame) = element else {
+            continue;
+        };
+        let mut changed = false;
+        for content in [&mut frame.story_content, &mut frame.text_content]
+            .into_iter()
+            .flatten()
+        {
+            for run in content.paragraphs.iter_mut().flat_map(|p| &mut p.runs) {
+                if let Some((number, _)) = run.note_id.as_ref().and_then(|id| placed.get(id)) {
+                    run.text = number.to_string();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if let Some(content) = shown_content(frame) {
+                frame.text = story_text(content);
+            }
+            if frame.raw_story_text.is_some() {
+                frame.raw_story_text = frame.story_content.as_ref().map(story_text);
+            }
+        }
+    }
+    let mut out: Vec<Footnote> = notes
+        .into_iter()
+        .filter_map(|mut note| {
+            let (number, anchor) = placed.get(&note.id)?.clone();
+            note.number = number;
+            if let Some((element_id, page_id)) = anchor {
+                note.element_id = Some(element_id);
+                note.page_id = Some(page_id);
+            }
+            Some(note)
+        })
+        .collect();
+    out.sort_by_key(|note| note.number);
+    project.settings.footnotes = out;
+}
+
+/// The footnote text style and separator rule of a document, from its `FootnoteOption`.
+fn footnote_option(
+    preferences: &str,
+    paragraph_styles: &[ParagraphStyle],
+    style_refs: &HashMap<String, usize>,
+) -> Option<FootnoteSettings> {
+    let doc = Document::parse(preferences).ok()?;
+    let option = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "FootnoteOption")?;
+    let pt = |name: &str| {
+        option
+            .attribute(name)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+    };
+    let text_style = option
+        .attribute("FootnoteTextStyle")
+        .and_then(|id| style_refs.get(styles::key(id)))
+        .map(|&i| &paragraph_styles[i]);
+    let rule_on = option.attribute("RuleOn") != Some("false");
+    Some(FootnoteSettings {
+        // "serif" is what a style gets when it names no font of its own.
+        font_family: text_style
+            .map(|s| s.font_family.clone())
+            .filter(|f| f != "serif"),
+        font_size_pt: text_style.map(|s| s.font_size_pt),
+        separator_rule_width_mm: if rule_on {
+            pt("RuleWidth").map(|w| round1(w * PT_TO_MM))
+        } else {
+            Some(0.0)
+        },
+        separator_rule_thickness_pt: if rule_on {
+            pt("RuleLineWeight")
+        } else {
+            Some(0.0)
+        },
+        ..Default::default()
+    })
+}
+
 pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     parse_idml_package_with_fonts(bytes, None)
 }
@@ -758,6 +939,7 @@ pub fn parse_idml_package_with_fonts(
         );
         story_order.sort();
     }
+    let mut notes: Vec<Footnote> = Vec::new();
     for fname in &story_order {
         let Some(data) = files.get(fname) else {
             continue;
@@ -795,10 +977,11 @@ pub fn parse_idml_package_with_fonts(
         let mut alignment = None;
         let mut color = None;
 
-        for pr in doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "ParagraphStyleRange")
-        {
+        // A footnote's text is nested inside the paragraph that refers to it. It becomes a note
+        // of the document and a numbered reference in that paragraph, not story text.
+        for pr in doc.descendants().filter(|n| {
+            n.is_element() && n.tag_name().name() == "ParagraphStyleRange" && !in_note(*n)
+        }) {
             let applied_p = pr.attribute("AppliedParagraphStyle");
             let matched_ps = applied_p.and_then(|ap| {
                 style_refs
@@ -844,10 +1027,9 @@ pub fn parse_idml_package_with_fonts(
             }
 
             let mut runs: Vec<StoryRun> = Vec::new();
-            for cr in pr
-                .descendants()
-                .filter(|n| n.is_element() && n.tag_name().name() == "CharacterStyleRange")
-            {
+            for cr in pr.descendants().filter(|n| {
+                n.is_element() && n.tag_name().name() == "CharacterStyleRange" && !in_note(*n)
+            }) {
                 let cr_pt = cr
                     .attribute("PointSize")
                     .and_then(|s| s.parse::<f64>().ok())
@@ -902,8 +1084,26 @@ pub fn parse_idml_package_with_fonts(
                 }
 
                 let mut range_text = String::new();
+                let mut range_notes: Vec<String> = Vec::new();
                 for node in cr.descendants().filter(|n| n.is_element()) {
+                    if in_note(node) {
+                        continue;
+                    }
                     match node.tag_name().name() {
+                        "Footnote" => {
+                            let id = format!("idml-note-{story_id}-{}", notes.len() + 1);
+                            notes.push(Footnote {
+                                kind: Some("footnote".into()),
+                                anchor_version: Some(1),
+                                id: id.clone(),
+                                number: 0,
+                                text: note_text(node),
+                                element_id: None,
+                                page_id: None,
+                            });
+                            range_notes.push(id);
+                            range_text.push(NOTE_MARK);
+                        }
                         "Content" => {
                             for ch in node.children() {
                                 if ch.is_text() {
@@ -935,6 +1135,7 @@ pub fn parse_idml_package_with_fonts(
 
                 // Color and face overrides belong to the actual run. Turning
                 // them into GREP rules restyles unrelated copies of the word.
+                let mut range_notes = range_notes.into_iter();
                 for (seg_idx, seg) in range_text.split('\n').enumerate() {
                     if seg_idx > 0 {
                         let flushed = if runs.is_empty() {
@@ -949,9 +1150,8 @@ pub fn parse_idml_package_with_fonts(
                             ..Default::default()
                         });
                     }
-                    if !seg.is_empty() {
-                        runs.push(StoryRun {
-                            text: seg.to_string(),
+                    for (piece_idx, piece) in seg.split(NOTE_MARK).enumerate() {
+                        let run = StoryRun {
                             character_style_id: character_style_id.map(str::to_owned),
                             bold,
                             italic,
@@ -960,7 +1160,22 @@ pub fn parse_idml_package_with_fonts(
                             font_size_pt: cr_pt,
                             color: cr_color.clone().filter(|c| c != "transparent"),
                             ..Default::default()
-                        });
+                        };
+                        if piece_idx > 0 {
+                            // A provisional digit keeps linked frames breaking as they will once
+                            // the notes are numbered in page order.
+                            runs.push(StoryRun {
+                                text: "1".into(),
+                                note_id: range_notes.next(),
+                                ..run.clone()
+                            });
+                        }
+                        if !piece.is_empty() {
+                            runs.push(StoryRun {
+                                text: piece.to_string(),
+                                ..run
+                            });
+                        }
                     }
                 }
             }
@@ -1558,6 +1773,10 @@ pub fn parse_idml_package_with_fonts(
         });
     }
 
+    let footnote_settings = files
+        .get("Resources/Preferences.xml")
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|xml| footnote_option(xml, &parsed_styles, &style_refs));
     let mut project = initial_editorial_state();
     project.settings.title = title.unwrap_or_else(|| "Imported InDesign Project".into());
     project.settings.preset = [
@@ -1612,6 +1831,21 @@ pub fn parse_idml_package_with_fonts(
     project.selected_element_ids.clear();
 
     distribute_threads(&mut project, &parents, supplied)?;
+    number_notes(&mut project, notes);
+    if let Some(option) = footnote_settings {
+        let settings = project
+            .settings
+            .footnote_settings
+            .get_or_insert_with(Default::default);
+        settings.font_family = option.font_family.or(settings.font_family.take());
+        settings.font_size_pt = option.font_size_pt.or(settings.font_size_pt);
+        settings.separator_rule_width_mm = option
+            .separator_rule_width_mm
+            .or(settings.separator_rule_width_mm);
+        settings.separator_rule_thickness_pt = option
+            .separator_rule_thickness_pt
+            .or(settings.separator_rule_thickness_pt);
+    }
     Ok(project)
 }
 
